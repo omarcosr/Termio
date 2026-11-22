@@ -82,6 +82,8 @@ export interface RemoteEntry {
   directory: boolean;
   size: number;
   modified: number;
+  /** Permission bits (`0o755`); 0 when the server does not report them. */
+  mode?: number;
 }
 
 export interface Transfer {
@@ -108,6 +110,8 @@ export interface FilesInfo {
   entries: RemoteEntry[];
   loading: boolean;
   transfers: Transfer[];
+  /** The transfers panel: shown or hidden by hand; unset follows whether there are any. */
+  transfersOpen?: boolean;
 }
 
 /** A tab: terminal panes side by side (or stacked), or a file browser. */
@@ -934,6 +938,8 @@ async function transfer(files: FilesInfo, direction: "up" | "down", name: string
   const request = nextRequest;
   const entry: Transfer = { request, name, direction, total, done: 0, state: "running", edit };
   files.transfers.unshift(entry);
+  // A new transfer brings the panel back, so its progress is never hidden.
+  files.transfersOpen = true;
   render();
   let ok = false;
   try {
@@ -1128,6 +1134,18 @@ export async function renameEntry(files: FilesInfo, entry: RemoteEntry, name: st
     await browse(files, files.path);
   } catch (error) {
     toast(message(error), "error");
+  }
+}
+
+/** `chmod`: sets the permission bits of an entry (`0o755`), then lists the folder again. */
+export async function chmodEntry(files: FilesInfo, entry: RemoteEntry, mode: number): Promise<boolean> {
+  try {
+    await sftpRequest("sftp.chmod", { id: files.id, path: joinPath(files.path, entry.name), mode: mode & 0o7777 });
+    await browse(files, files.path);
+    return true;
+  } catch (error) {
+    toast(message(error), "error");
+    return false;
   }
 }
 

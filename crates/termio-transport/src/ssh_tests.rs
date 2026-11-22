@@ -6,6 +6,8 @@
 struct MemoryFs {
     files: std::collections::BTreeMap<String, Vec<u8>>,
     dirs: std::collections::BTreeSet<String>,
+    /// Permission bits set with SETSTAT; the default otherwise.
+    modes: std::collections::BTreeMap<String, u32>,
 }
 
 struct SftpServer {
@@ -21,8 +23,12 @@ fn ok(id: u32) -> Status {
 }
 
 fn attrs(directory: bool, size: u64) -> FileAttributes {
+    attrs_with(directory, size, None)
+}
+
+fn attrs_with(directory: bool, size: u64, mode: Option<u32>) -> FileAttributes {
     let mut attrs = FileAttributes::empty();
-    attrs.permissions = Some(if directory { 0o040755 } else { 0o100644 });
+    attrs.permissions = Some(if directory { 0o040000 | mode.unwrap_or(0o755) } else { 0o100000 | mode.unwrap_or(0o644) });
     attrs.size = Some(size);
     attrs.mtime = Some(1_700_000_000);
     attrs
@@ -63,8 +69,9 @@ impl russh_sftp::server::Handler for SftpServer {
         let prefix = format!("{path}/");
         let fs = self.files.lock().unwrap();
         let child = |full: &String| full.strip_prefix(&prefix).filter(|rest| !rest.contains('/')).map(str::to_owned);
-        let mut files: Vec<File> = fs.dirs.iter().filter_map(|dir| child(dir).map(|name| File::new(name, attrs(true, 0)))).collect();
-        files.extend(fs.files.iter().filter_map(|(file, data)| child(file).map(|name| File::new(name, attrs(false, data.len() as u64)))));
+        let mode = |full: &String| fs.modes.get(full).copied();
+        let mut files: Vec<File> = fs.dirs.iter().filter_map(|dir| child(dir).map(|name| File::new(name, attrs_with(true, 0, mode(dir))))).collect();
+        files.extend(fs.files.iter().filter_map(|(file, data)| child(file).map(|name| File::new(name, attrs_with(false, data.len() as u64, mode(file))))));
         Ok(Name { id, files })
     }
 
@@ -135,6 +142,17 @@ impl russh_sftp::server::Handler for SftpServer {
         self.files.lock().unwrap().files.remove(&path).map(|_| ok(id)).ok_or(StatusCode::NoSuchFile)
     }
 
+    async fn setstat(&mut self, id: u32, path: String, attrs: FileAttributes) -> Result<Status, Self::Error> {
+        let mut fs = self.files.lock().unwrap();
+        if !fs.files.contains_key(&path) && !fs.dirs.contains(&path) {
+            return Err(StatusCode::NoSuchFile);
+        }
+        if let Some(mode) = attrs.permissions {
+            fs.modes.insert(path, mode & 0o7777);
+        }
+        Ok(ok(id))
+    }
+
     async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, Self::Error> {
         let mut fs = self.files.lock().unwrap();
         let data = fs.files.remove(&from).ok_or(StatusCode::NoSuchFile)?;
@@ -165,6 +183,12 @@ fn sftp_lists_uploads_downloads_and_renames() {
         let shape: Vec<(&str, bool)> = listing.iter().map(|entry| (entry.name.as_str(), entry.directory)).collect();
         assert_eq!(shape, [("logs", true), ("data.bin", false)], "directories first");
         assert_eq!(listing[1].size, payload.len() as u64);
+        assert_eq!((listing[0].mode, listing[1].mode), (0o755, 0o644), "the permission bits, without the file type");
+        sftp.chmod("/home/termio/data.bin", 0o600).await.unwrap();
+        sftp.chmod("/home/termio/logs", 0o750).await.unwrap();
+        let modes: Vec<u32> = sftp.list("/home/termio").await.unwrap().iter().map(|entry| entry.mode).collect();
+        assert_eq!(modes, [0o750, 0o600]);
+        assert!(sftp.chmod("/home/termio/missing", 0o600).await.is_err());
         sftp.rename("/home/termio/data.bin", "/home/termio/renamed.bin").await.unwrap();
         let back = dir.join("down.bin");
         sftp.download("/home/termio/renamed.bin", &back, |_| {}).await.unwrap();

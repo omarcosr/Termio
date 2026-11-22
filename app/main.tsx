@@ -25,7 +25,7 @@ import {
   ui, biometrics, closeTermSearch, openTermSearch, setTermQuery, stepTermSearch, reportFault } from "./state/store";
 import { color, font, isLight } from "./ui/tokens";
 import { handleBack, middleClickTab, Root } from "./views/Shell";
-import { cancelPath } from "./views/Files";
+import { cancelPath, closeFileMenu, pressPath } from "./views/Files";
 import { forwardPointer, imeKey, sessionOfIme, sessionOfNode, touchPointer } from "./views/TerminalPane";
 import { touch } from "./ui/kit";
 import { applyUpdate, checkUpdates, startUpdateChecks } from "./state/updates";
@@ -189,12 +189,18 @@ function shortcut(event: KeyInput): boolean {
 
 app.onEvent(event => {
   if (event.type === "keyboard") {
-    if (shortcut(event)) return;
-    // Escape in the Files path field puts the path bar back.
-    if (event.phase === "down" && event.key === "Escape" && event.id?.startsWith("files-path-")) {
-      const files = ui.tabs.find(tab => tab.files && `files-path-${tab.files.id}` === event.id)?.files;
-      if (files) cancelPath(files);
+    // Escape closes the file browser's right-click menu before anything else sees it.
+    if (event.phase === "down" && event.key === "Escape" && closeFileMenu()) {
+      app.update();
       return;
+    }
+    if (shortcut(event)) return;
+    // Escape in the Files path field puts the crumbs back. Native may blur the field first, so
+    // the event can name no node: the shown Files tab is the one being edited.
+    if (event.phase === "down" && event.key === "Escape" && (event.id === null || event.id.startsWith("files-path-"))) {
+      const files = ui.tabs.find(tab => tab.files && (`files-path-${tab.files.id}` === event.id || (event.id === null && tab.id === ui.active)))?.files;
+      if (files && cancelPath(files)) return;
+      if (event.id !== null) return;
     }
     // The soft keyboard's hidden field: its text arrives through the field (onChange), the
     // keys that type nothing (Enter, Backspace, arrows) as key events.
@@ -212,6 +218,11 @@ app.onEvent(event => {
     if (session !== undefined && free && !ui.paletteOpen && ui.prompts.length === 0) core().key(session, event);
   } else if (event.type === "pointer") {
     if (middleClickTab(event)) return;
+    // A press on a Files path field shows the path it just selected in place of the crumbs.
+    if ((event.phase === "down" || event.phase === "up") && event.id?.startsWith("files-path-")) {
+      pressPath(event.id, event.phase);
+      app.update();
+    }
     const target = sessionOfNode(event.id);
     if (target !== undefined) {
       // Clicking into a pane of a split gives it the keyboard.

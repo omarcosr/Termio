@@ -1,11 +1,11 @@
-import { Column, Pressable, Row, Scroll, Text } from "@tarve/core";
-import { browse, dialogs, editRemote, refresh, joinPath, makeDirectory, openLocalFile, removeEntry, renameEntry, saveDownload, ui, upload, uploadEdited, type FilesInfo, type RemoteEntry, type Transfer } from "../state/store";
-import { Glyph } from "../ui/icons";
-import { compact, Action, ANDROID, IconAction, TextField, mono } from "../ui/kit";
+import { Column, Modal, Pressable, Row, Scroll, Text, clipboard, viewport } from "@tarve/core";
+import { browse, chmodEntry, dialogs, editRemote, refresh, toast, joinPath, makeDirectory, openLocalFile, removeEntry, renameEntry, saveDownload, ui, upload, uploadEdited, type FilesInfo, type RemoteEntry, type Transfer } from "../state/store";
+import { Glyph, type IconId } from "../ui/icons";
+import { compact, dialogWidth, touch, Action, ANDROID, Hint, IconAction, Label, TextField, mono } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
 import { locale, t } from "../i18n";
 
-const drafts = new Map<number, { newFolder?: string; renaming?: { entry: string; name: string }; selected?: string; path?: string }>();
+const drafts = new Map<number, { newFolder?: string; renaming?: { entry: string; name: string }; selected?: string; path?: string; pressed?: boolean; epoch?: number }>();
 
 function draft(files: FilesInfo) {
   let value = drafts.get(files.id);
@@ -39,6 +39,7 @@ async function pickUpload(files: FilesInfo) {
 /** Goes to a typed path: absolute, ~ for home, or relative to the folder shown. */
 function goTo(files: FilesInfo, typed: string): void {
   draft(files).path = undefined;
+  draft(files).pressed = false;
   const path = typed.trim();
   if (!path) return;
   const home = files.home ?? "/";
@@ -47,10 +48,28 @@ function goTo(files: FilesInfo, typed: string): void {
   void browse(files, absolute).then(() => { if (files.path !== absolute) draft(files).path = path; });
 }
 
-/** Turns the path bar into a field holding the current path, focused once it is drawn. */
+/** Shows the field's text in place of the crumbs, holding the current path. */
 function editPath(files: FilesInfo): void {
   draft(files).path = files.path;
+  draft(files).pressed = false;
   refresh();
+}
+
+/**
+ * A press on a path field (raw pointer event, from main.tsx). While the crumbs show, the field
+ * selects all of its text on a press (userSelect "all"): the press swaps the crumbs for the text,
+ * and its release, once native has made the selection, lets later presses place the caret.
+ * Typing then replaces the whole selection, as in an address bar.
+ */
+export function pressPath(id: string | null, phase: "down" | "up"): void {
+  const files = ui.tabs.find(tab => tab.files && pathFieldId(tab.files) === id)?.files;
+  if (!files) return;
+  const state = draft(files);
+  if (phase === "down" && state.path === undefined) editPath(files);
+  else if (phase === "up" && state.path !== undefined && !state.pressed) {
+    state.pressed = true;
+    refresh();
+  }
 }
 
 export const editPathForTest = editPath;
@@ -59,38 +78,54 @@ export const editPathForTest = editPath;
 export function cancelPath(files: FilesInfo): boolean {
   if (draft(files).path === undefined) return false;
   draft(files).path = undefined;
+  draft(files).pressed = false;
   refresh();
   return true;
 }
 
-/** The path bar: the folders as text; a tap turns it into a field, Enter goes there. */
+/**
+ * The path bar: a field that shows the folders as crumbs until it is pressed. The press selects
+ * the whole path, as an address bar does, so typing replaces it; Enter goes there.
+ */
 function PathBar({ files }: { files: FilesInfo }) {
   const state = draft(files);
-  if (state.path !== undefined) {
-    return (
-      <Row flex={1} style={{ minWidth: 0 }}>
-        <TextField
-          id={pathFieldId(files)}
-          autoFocus
-          value={state.path}
-          placeholder="/path/to/folder"
-          onChange={value => { state.path = value; }}
-          onSubmit={value => goTo(files, value)}
-          style={{ flex: 1, minWidth: 0, height: 32, ...mono, fontSize: 12.5 }}
-        />
-      </Row>
-    );
-  }
+  const editing = state.path !== undefined;
   return (
-    <Pressable
-      flex={1}
-      focusable
-      onClick={() => editPath(files)}
-      control={{ role: "button", label: t("Path {path}. Edit", { path: files.path }) }}
-      style={{ direction: "row", align: "center", minWidth: 0, height: 32, padding: { left: 10, right: 10 }, radius: radius.control, borderColor: "transparent", borderWidth: 1, hover: { background: color.hover, borderColor: color.line } }}
-    >
-      <Crumbs files={files} />
-    </Pressable>
+    <Row flex={1} style={{ position: "relative", minWidth: 0, height: 32 }}>
+      <TextField
+        key={`path-${state.epoch ?? 0}`}
+        id={pathFieldId(files)}
+        value={editing ? state.path! : files.path}
+        placeholder="/path/to/folder"
+        onChange={value => {
+          // Escape empties the field after it put the crumbs back: a new field shows the path again.
+          // The live state, not this render's: the change can reach a handler from before the Escape.
+          if (state.path === undefined && value === "") {
+            state.epoch = (state.epoch ?? 0) + 1;
+            refresh();
+            return;
+          }
+          state.path = value;
+          state.pressed = true;
+        }}
+        onSubmit={value => goTo(files, value)}
+        style={{
+          flex: 1,
+          minWidth: 0,
+          height: 32,
+          ...mono,
+          fontSize: 12.5,
+          // The first press selects all of it; after that presses place the caret.
+          userSelect: editing && state.pressed ? "auto" : "all",
+          ...(editing ? {} : { foreground: "transparent", caretColor: "transparent", background: "transparent", borderColor: "transparent", hover: { background: color.hover, borderColor: color.line } }),
+        }}
+      />
+      {editing ? null : (
+        <Row style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, align: "center", padding: { left: 11, right: 11 }, pointerEvents: "none", minWidth: 0 }}>
+          <Crumbs files={files} />
+        </Row>
+      )}
+    </Row>
   );
 }
 
@@ -115,11 +150,14 @@ function EntryRow({ files, entry }: { files: FilesInfo; entry: RemoteEntry }) {
   const selected = state.selected === entry.name;
   const renaming = state.renaming?.entry === entry.name ? state.renaming : undefined;
   const open = () => entry.directory ? browse(files, joinPath(files.path, entry.name)) : saveDownload(files, entry);
+  // Native names the node under the pointer, not its row: the name's own Pressable needs it too.
+  const context = (position: { x: number; y: number }) => { state.selected = entry.name; cancelPath(files); openFileMenu(files, entry, position.x, position.y); };
   return (
     <Pressable
       key={entry.name}
       focusable
       onClick={() => { state.selected = entry.name; cancelPath(files); }}
+      onContextMenu={context}
       onKeyDown={key => { if (key === "Enter") open(); }}
       style={{ direction: "row", align: "center", gap: 12, height: 36, padding: { left: 14, right: 6 }, radius: radius.control, background: selected ? color.raised : "transparent", hover: { background: color.raised } }}
     >
@@ -134,7 +172,7 @@ function EntryRow({ files, entry }: { files: FilesInfo; entry: RemoteEntry }) {
           />
         </Row>
       ) : (
-        <Pressable flex={1} onClick={open} style={{ minWidth: 0 }}>
+        <Pressable flex={1} onClick={open} onContextMenu={context} style={{ minWidth: 0 }}>
           <Text size={13} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{entry.name}</Text>
         </Pressable>
       )}
@@ -142,18 +180,20 @@ function EntryRow({ files, entry }: { files: FilesInfo; entry: RemoteEntry }) {
       {compact() ? null : <Text size={12} color={color.faint} style={{ width: 130, textAlign: "end" }}>{when(entry.modified)}</Text>}
       {/* A phone shows the actions of the selected row only, where the size column was. */}
       <Row gap={2} style={compact() ? { display: selected ? "flex" : "none", shrink: 0 } : { width: ACTIONS_WIDTH, justify: "end", opacity: selected ? 1 : 0.0 }}>
-        {entry.directory ? null : <IconAction icon="download" label={t("Download {name}", { name: entry.name })} onClick={() => saveDownload(files, entry)} />}
+        {entry.directory ? null : <IconAction icon="download" label={t("Download {name}", { name: entry.name })} onClick={() => saveDownload(files, entry)} onContextMenu={context} />}
         {/* Android has no editors to hand a file to. */}
-        {entry.directory || ANDROID ? null : <IconAction icon="code" label={t("Open {name} in the editor", { name: entry.name })} onClick={() => editRemote(files, entry)} />}
-        <IconAction icon="pencil" label={t("Rename {name}", { name: entry.name })} onClick={() => { state.renaming = { entry: entry.name, name: entry.name }; }} />
-        <IconAction icon="trash" label={t("Delete {name}", { name: entry.name })} onClick={() => removeEntry(files, entry)} />
+        {entry.directory || ANDROID ? null : <IconAction icon="code" label={t("Open {name} in the editor", { name: entry.name })} onClick={() => editRemote(files, entry)} onContextMenu={context} />}
+        <IconAction icon="pencil" label={t("Rename {name}", { name: entry.name })} onClick={() => { state.renaming = { entry: entry.name, name: entry.name }; }} onContextMenu={context} />
+        {/* A touch screen has no right click: its permissions sit with the row's actions. */}
+        {touch() ? <IconAction icon="lock" label={t("Permissions of {name}", { name: entry.name })} onClick={() => openPermissions(files, entry)} /> : null}
+        <IconAction icon="trash" label={t("Delete {name}", { name: entry.name })} onClick={() => removeEntry(files, entry)} onContextMenu={context} />
       </Row>
     </Pressable>
   );
 }
 
-/** The row's action buttons: download, edit, rename, delete (edit not on Android). */
-const ACTIONS_WIDTH = ANDROID ? 96 : 128;
+/** The row's action buttons: download, edit, rename, delete (edit not on Android; permissions on touch). */
+const ACTIONS_WIDTH = (ANDROID ? 96 : 128) + (touch() ? 32 : 0);
 
 function TransferRow({ files, transfer }: { files: FilesInfo; transfer: Transfer }) {
   const fraction = transfer.total ? Math.min(1, transfer.done / transfer.total) : transfer.state === "done" ? 1 : 0;
@@ -202,6 +242,8 @@ export function Files({ files }: { files: FilesInfo }) {
           <IconAction icon="refresh" label={t("Refresh")} onClick={() => browse(files, files.path)} />
           {narrow ? <IconAction icon="folderPlus" label={t("New folder")} onClick={() => { state.newFolder = ""; }} /> : <Action icon="folderPlus" label={t("New folder")} onClick={() => { state.newFolder = ""; }} />}
           {narrow ? <IconAction icon="upload" label={t("Upload")} color={color.accent} onClick={() => pickUpload(files)} /> : <Action tone="primary" icon="upload" label={t("Upload")} onClick={() => pickUpload(files)} />}
+          {/* The transfers panel toggles from here, even with none yet. */}
+          {narrow ? null : <IconAction icon={transfersShown(files) ? "panelClose" : "panelOpen"} label={transfersShown(files) ? t("Hide transfers") : t("Show transfers")} color={transfersShown(files) ? color.accent : undefined} onClick={() => toggleTransfers(files)} />}
         </Row>
         {state.newFolder !== undefined ? (
           <Row gap={8} align="center" style={{ padding: { left: 16, right: 16, top: 10, bottom: 10 }, borderColor: color.line, borderWidth: { bottom: 1 } }}>
@@ -228,10 +270,17 @@ export function Files({ files }: { files: FilesInfo }) {
           </Column>
         </Scroll>
       </Column>
-      {files.transfers.length > 0 && !narrow ? <Transfers files={files} narrow={false} /> : null}
+      {transfersShown(files) && !narrow ? <Transfers files={files} narrow={false} /> : null}
     </Row>
     {/* A phone has no room beside the list: the transfers sit under it. */}
-    {files.transfers.length > 0 && narrow ? <Transfers files={files} narrow /> : null}
+    {transfersShown(files) && narrow ? <Transfers files={files} narrow /> : null}
+    {/* A phone has no room for the toggle in the toolbar: a thin bar under the list brings the panel back. */}
+    {narrow && !transfersShown(files) && files.transfers.length > 0 ? (
+      <Pressable onClick={() => toggleTransfers(files)} control={{ role: "button", label: t("Show transfers") }} style={{ direction: "row", align: "center", gap: 8, height: 40, padding: { left: 14, right: 14 }, background: color.panel, borderColor: color.line, borderWidth: { top: 1 } }}>
+        <Glyph name="panelOpen" size={14} color={color.muted} />
+        <Text size={12.5} color={color.muted}>{`${t("Transfers")} · ${files.transfers.length}`}</Text>
+      </Pressable>
+    ) : null}
     </Column>
   );
 }
@@ -241,10 +290,228 @@ function Transfers({ files, narrow }: { files: FilesInfo; narrow: boolean }) {
     <Column style={narrow
       ? { height: 180, shrink: 0, overflow: "hidden", padding: 12, background: color.panel, borderColor: color.line, borderWidth: { top: 1 } }
       : { width: 280, shrink: 1, minWidth: 200, overflow: "hidden", padding: 16, background: color.panel, borderColor: color.line, borderWidth: { left: 1 } }}>
-      <Text size={13} weight={650} color={color.text}>{t("Transfers")}</Text>
+      <Row align="center" gap={8} style={{ shrink: 0 }}>
+        <Text size={13} weight={650} color={color.text} style={{ flex: 1 }}>{t("Transfers")}</Text>
+        <IconAction icon="x" size={26} label={t("Hide transfers")} onClick={() => toggleTransfers(files)} />
+      </Row>
+      {files.transfers.length === 0 ? <Row style={{ padding: { top: 8 } }}><Hint>{t("No transfers yet.")}</Hint></Row> : null}
       <Scroll flex={1}>
         <Column>{files.transfers.map(transfer => <TransferRow key={transfer.request} files={files} transfer={transfer} />)}</Column>
       </Scroll>
     </Column>
+  );
+}
+
+/** Unset: the panel shows once there is a transfer to show. */
+function transfersShown(files: FilesInfo): boolean {
+  return files.transfersOpen ?? files.transfers.length > 0;
+}
+
+function toggleTransfers(files: FilesInfo): void {
+  files.transfersOpen = !transfersShown(files);
+  refresh();
+}
+
+// --- The right-click menu and the permissions dialog --------------------------------------------
+
+let menu: { files: FilesInfo; entry: RemoteEntry; x: number; y: number } | undefined;
+
+function openFileMenu(files: FilesInfo, entry: RemoteEntry, x: number, y: number): void {
+  menu = { files, entry, x, y };
+  refresh();
+}
+
+/** Closes the right-click menu, else the permissions dialog; false when neither was open (Escape, Back). */
+export function closeFileMenu(): boolean {
+  if (!menu && !permissions) return false;
+  if (menu) menu = undefined;
+  else permissions = undefined;
+  refresh();
+  return true;
+}
+
+/** `rwxr-xr-x` for `0o755`. */
+export function modeText(mode: number): string {
+  return [6, 3, 0].map(shift => (mode >> shift) & 7).map(bits => (bits & 4 ? "r" : "-") + (bits & 2 ? "w" : "-") + (bits & 1 ? "x" : "-")).join("");
+}
+
+const currentMode = (entry: RemoteEntry) => entry.mode || (entry.directory ? 0o755 : 0o644);
+
+const MENU_WIDTH = 230;
+const MENU_ITEM = 34;
+
+function MenuItem(props: { id: string; icon: IconId; label: string; detail?: string; danger?: boolean; onClick: () => void }) {
+  const run = () => { menu = undefined; props.onClick(); refresh(); };
+  return (
+    <Pressable
+      id={props.id}
+      focusable
+      onClick={run}
+      onKeyDown={key => { if (key === "Enter") run(); }}
+      control={{ role: "menuitem", label: props.label }}
+      style={{ direction: "row", align: "center", gap: 10, height: MENU_ITEM, padding: { left: 10, right: 10 }, radius: radius.control - 2, cursor: "pointer", hover: { background: color.hover }, active: { background: color.lineStrong }, focusVisible: { outlineWidth: 2, outlineColor: color.accent } }}
+    >
+      <Glyph name={props.icon} size={14} color={props.danger ? color.danger : color.muted} />
+      <Text size={13} weight={500} color={props.danger ? color.danger : color.text} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{props.label}</Text>
+      {props.detail ? <Text size={11.5} color={color.faint} style={{ ...mono, shrink: 0 }}>{props.detail}</Text> : null}
+    </Pressable>
+  );
+}
+
+/** The right-click menu of a file or folder, where the pointer was, kept inside the window. */
+function FileMenu() {
+  if (!menu) return null;
+  const { files, entry } = menu;
+  const path = joinPath(files.path, entry.name);
+  const items: { icon: IconId; label: string; detail?: string; danger?: boolean; run: () => void }[] = [
+    entry.directory
+      ? { icon: "folder", label: t("Open"), run: () => void browse(files, path) }
+      : { icon: "download", label: t("Download"), run: () => void saveDownload(files, entry) },
+    ...(entry.directory || ANDROID ? [] : [{ icon: "code" as const, label: t("Open in the editor"), run: () => void editRemote(files, entry) }]),
+    { icon: "pencil", label: t("Rename"), run: () => { draft(files).renaming = { entry: entry.name, name: entry.name }; } },
+    { icon: "lock", label: t("Permissions…"), detail: entry.mode ? modeText(entry.mode) : undefined, run: () => openPermissions(files, entry) },
+    { icon: "copy", label: t("Copy path"), run: () => { clipboard.writeText(path).then(() => toast(t("Copied")), () => toast(t("Could not reach the clipboard"), "error")); } },
+    { icon: "trash", label: t("Delete"), danger: true, run: () => void removeEntry(files, entry) },
+  ];
+  const size = viewport();
+  const height = items.length * (MENU_ITEM + 2) + 14;
+  const left = Math.max(4, Math.min(menu.x, size.width - MENU_WIDTH - 4));
+  // Below the pointer, or above it when the window ends first.
+  const top = menu.y + height > size.height - 4 ? Math.max(4, menu.y - height) : menu.y;
+  return (
+    <Column
+      id="file-menu"
+      portal
+      dismissOnOutside
+      onOutsideClick={() => { menu = undefined; refresh(); }}
+      style={{ position: "absolute", left, top, width: MENU_WIDTH, zIndex: 1000, padding: 6, gap: 2, radius: radius.panel, background: color.panel, borderColor: color.line, borderWidth: 1, boxShadow: "0 10px 28px #00000066" }}
+    >
+      {items.map((item, index) => <MenuItem key={item.label} id={`file-menu-${index}`} icon={item.icon} label={item.label} detail={item.detail} danger={item.danger} onClick={item.run} />)}
+    </Column>
+  );
+}
+
+let permissions: { files: FilesInfo; entry: RemoteEntry; mode: number; text: string; busy?: boolean } | undefined;
+
+function openPermissions(files: FilesInfo, entry: RemoteEntry): void {
+  const mode = currentMode(entry);
+  permissions = { files, entry, mode, text: mode.toString(8).padStart(3, "0") };
+  refresh();
+}
+
+export const openPermissionsForTest = openPermissions;
+
+const WHO = () => [{ label: t("Owner"), shift: 6 }, { label: t("Group"), shift: 3 }, { label: t("Others"), shift: 0 }];
+const WHAT = () => [{ label: t("Read"), bit: 4 }, { label: t("Write"), bit: 2 }, { label: t("Execute"), bit: 1 }];
+
+function setMode(mode: number): void {
+  if (!permissions) return;
+  permissions.mode = mode;
+  permissions.text = mode.toString(8).padStart(3, "0");
+  refresh();
+}
+
+async function applyPermissions(): Promise<void> {
+  const open = permissions;
+  if (!open || open.busy) return;
+  open.busy = true;
+  refresh();
+  const ok = await chmodEntry(open.files, open.entry, open.mode);
+  open.busy = false;
+  if (ok && permissions === open) permissions = undefined;
+  refresh();
+}
+
+function Check({ on, label, onToggle }: { on: boolean; label: string; onToggle: () => void }) {
+  return (
+    <Pressable
+      focusable
+      control={{ role: "checkbox", label, checked: on }}
+      onClick={onToggle}
+      onKeyDown={key => { if (key === " " || key === "Enter") onToggle(); }}
+      style={{ flex: 1, height: 34, align: "center", justify: "center", radius: radius.control, cursor: "pointer", hover: { background: color.raised } }}
+    >
+      <Row align="center" justify="center" style={{ width: 18, height: 18, radius: 4, borderColor: on ? color.accent : color.lineStrong, borderWidth: 1, background: on ? color.accentSoft : "transparent" }}>
+        {on ? <Glyph name="check" size={12} color={color.accent} strokeWidth={2.5} /> : null}
+      </Row>
+    </Pressable>
+  );
+}
+
+/** `chmod` of one file or folder: read, write and execute for owner, group and others, or the octal number. */
+function PermissionsDialog() {
+  const open = permissions;
+  const mode = open?.mode ?? 0;
+  const valid = open ? /^[0-7]{3,4}$/.test(open.text.trim()) : false;
+  const changed = open ? mode !== currentMode(open.entry) : false;
+  return (
+    <Modal
+      open={open !== undefined}
+      onOpenChange={next => { if (!next) { permissions = undefined; refresh(); } }}
+      title={open ? t("Permissions of {name}", { name: open.entry.name }) : ""}
+      width={dialogWidth(400)}
+      closeOnOverlay
+      closeOnEscape
+      footer={
+        <Row gap={8} justify="end">
+          <Action label={t("Cancel")} onClick={() => { permissions = undefined; refresh(); }} />
+          <Action tone="primary" icon="check" label={t("Apply")} busy={open?.busy} disabled={!valid || !changed} onClick={() => void applyPermissions()} />
+        </Row>
+      }
+    >
+      {open ? (
+        <Column gap={14}>
+          <Column gap={2}>
+            <Row align="center" style={{ height: 24 }}>
+              <Row style={{ width: 84, shrink: 0 }} />
+              {WHAT().map(what => <Text key={what.label} size={11.5} weight={650} color={color.faint} style={{ flex: 1, textAlign: "center" }}>{what.label}</Text>)}
+            </Row>
+            {WHO().map(who => (
+              <Row key={who.label} align="center">
+                <Text size={13} color={color.text} style={{ width: 84, shrink: 0 }}>{who.label}</Text>
+                {WHAT().map(what => {
+                  const bit = what.bit << who.shift;
+                  return <Check key={what.label} on={(mode & bit) !== 0} label={`${who.label}: ${what.label}`} onToggle={() => setMode(mode ^ bit)} />;
+                })}
+              </Row>
+            ))}
+          </Column>
+          <Row gap={12} align="end">
+            <Column gap={6} style={{ width: 110, shrink: 0 }}>
+              <Label>{t("Octal")}</Label>
+              <TextField
+                id="files-permissions-octal"
+                value={open.text}
+                onChange={value => {
+                  open.text = value;
+                  if (/^[0-7]{3,4}$/.test(value.trim())) open.mode = parseInt(value.trim(), 8);
+                  refresh();
+                }}
+                onSubmit={() => { if (valid && changed) void applyPermissions(); }}
+                style={{ ...mono, fontSize: 13 }}
+              />
+            </Column>
+            <Column gap={6} flex={1} style={{ minWidth: 0 }}>
+              <Label>{t("Symbolic")}</Label>
+              <Row align="center" style={{ height: 34 }}>
+                <Text size={13} color={color.text} style={{ ...mono }}>{(open.entry.directory ? "d" : "-") + modeText(mode)}</Text>
+              </Row>
+            </Column>
+          </Row>
+          {open.entry.directory ? <Hint>{t("Applies to this folder only, not to what is inside it.")}</Hint> : null}
+          {open.entry.mode ? null : <Hint>{t("The server did not report the current permissions; these are the usual ones.")}</Hint>}
+        </Column>
+      ) : null}
+    </Modal>
+  );
+}
+
+/** The file browser's right-click menu and permissions dialog, drawn over the whole window (Root). */
+export function FileOverlays() {
+  return (
+    <>
+      <FileMenu />
+      <PermissionsDialog />
+    </>
   );
 }

@@ -503,6 +503,8 @@ pub struct RemoteEntry {
     pub size: u64,
     /// Seconds since the epoch.
     pub modified: u64,
+    /// Permission bits (`0o755`), without the file type.
+    pub mode: u32,
 }
 
 /// A file transfer session on its own connection, so a big copy never slows the shell.
@@ -541,7 +543,7 @@ impl Sftp {
             .filter(|entry| entry.file_name() != "." && entry.file_name() != "..")
             .map(|entry| {
                 let meta = entry.metadata();
-                RemoteEntry { name: entry.file_name(), directory: meta.is_dir(), size: meta.size.unwrap_or(0), modified: meta.mtime.unwrap_or(0) as u64 }
+                RemoteEntry { name: entry.file_name(), directory: meta.is_dir(), size: meta.size.unwrap_or(0), modified: meta.mtime.unwrap_or(0) as u64, mode: meta.permissions.unwrap_or(0) & 0o7777 }
             })
             .collect();
         entries.sort_by(|a, b| b.directory.cmp(&a.directory).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -597,6 +599,13 @@ impl Sftp {
 
     pub async fn rename(&self, from: &str, to: &str) -> Result<(), String> {
         self.session.rename(from, to).await.map_err(|error| error.to_string())
+    }
+
+    /// `chmod`: sets the permission bits (`0o755`) and leaves the rest of the attributes alone.
+    pub async fn chmod(&self, path: &str, mode: u32) -> Result<(), String> {
+        let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+        attrs.permissions = Some(mode & 0o7777);
+        self.session.set_metadata(path, attrs).await.map_err(|error| error.to_string())
     }
 }
 

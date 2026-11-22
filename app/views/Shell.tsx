@@ -35,7 +35,7 @@ import type { DragEndEvent } from "@tarve/core";
 import { Glyph, type IconId } from "../ui/icons";
 import { ANDROID, touch, Action, compact, dialogWidth, IconAction, mono, TextField, Hint, Label } from "../ui/kit";
 import { color, font, radius, labels } from "../ui/tokens";
-import { cancelPath, Files } from "./Files";
+import { cancelPath, closeFileMenu, FileOverlays, Files } from "./Files";
 import { HostKeyPrompt } from "./HostKeyPrompt";
 import { closeImport, Hosts, QuickConnect, quickBar, address as hostAddress, matches as hostMatches } from "./Hosts";
 import { closeNewKey, Keychain, KnownHosts } from "./Keychain";
@@ -827,6 +827,7 @@ function TitleActions() {
  */
 export function handleBack(): boolean {
   if (ui.fault) { dismissFault(); return true; }
+  if (closeFileMenu()) return true;
   if (switcherOpen) { switcherOpen = false; return true; }
   if (newMenuOpen) { newMenuOpen = false; newMenuQuery = ""; return true; }
   if (ui.paletteOpen) { ui.paletteOpen = false; return true; }
@@ -856,6 +857,7 @@ export function Root() {
           <Shell />
         </Column>
       ) : <Unlock />}
+      {ready ? <FileOverlays /> : null}
       <FaultDialog />
     </Column>
   );

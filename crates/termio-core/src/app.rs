@@ -872,7 +872,7 @@ fn sftp_call(operation: &str, request: &Value) -> Result<Value, String> {
             let (sftp, dir) = (sftp_session(id)?, path("path")?);
             sftp_job(job, move || async move {
                 let entries = sftp.list(&dir).await?;
-                Ok(json!(entries.into_iter().map(|entry| json!({ "name": entry.name, "directory": entry.directory, "size": entry.size, "modified": entry.modified })).collect::<Vec<_>>()))
+                Ok(json!(entries.into_iter().map(|entry| json!({ "name": entry.name, "directory": entry.directory, "size": entry.size, "modified": entry.modified, "mode": entry.mode })).collect::<Vec<_>>()))
             });
             Ok(json!({}))
         }
@@ -907,6 +907,12 @@ fn sftp_call(operation: &str, request: &Value) -> Result<Value, String> {
         "sftp.rename" => {
             let (sftp, from, to) = (sftp_session(id)?, path("from")?, path("to")?);
             sftp_job(job, move || async move { sftp.rename(&from, &to).await.map(|_| json!({})) });
+            Ok(json!({}))
+        }
+        "sftp.chmod" => {
+            let (sftp, target) = (sftp_session(id)?, path("path")?);
+            let mode = request["mode"].as_u64().filter(|mode| *mode <= 0o7777).ok_or("missing mode")? as u32;
+            sftp_job(job, move || async move { sftp.chmod(&target, mode).await.map(|_| json!({})) });
             Ok(json!({}))
         }
         _ => Err(format!("unknown op '{operation}'")),

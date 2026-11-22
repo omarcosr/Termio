@@ -128,10 +128,11 @@ export function Action(props: { label: string; onClick: () => void; tone?: Tone;
   );
 }
 
-export function IconAction(props: { icon: IconId; label: string; onClick: () => void; size?: number; color?: string; focusable?: boolean }) {
+export function IconAction(props: { icon: IconId; label: string; onClick: () => void; size?: number; color?: string; focusable?: boolean; onContextMenu?: (position: { x: number; y: number }) => void }) {
   return (
     <Pressable
       onClick={props.onClick}
+      onContextMenu={props.onContextMenu}
       focusable={props.focusable ?? true}
       control={{ role: "button", label: props.label }}
       style={{
