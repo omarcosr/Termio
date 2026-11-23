@@ -55,6 +55,22 @@ pub fn snapshot(vt: &Vt) -> (Vec<Row>, Option<(u16, u16)>) {
     (rows, vt.cursor().map(|cursor| (cursor.line as u16, cursor.column as u16)))
 }
 
+/// The rows that scrolled into the emulator's history since the last call, oldest first. The
+/// history is emptied: it only holds what the next frame has not sent yet.
+pub fn scrolled(vt: &mut Vt) -> Vec<Row> {
+    let theme = vt.theme();
+    let mut cells = Vec::new();
+    let rows = (1..=vt.history() as i32)
+        .rev()
+        .map(|back| {
+            vt.grid_row(-back, &mut cells);
+            row(&cells, &theme)
+        })
+        .collect();
+    vt.clear_history();
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,7 +103,7 @@ mod tests {
         let mut source = Vt::new(30, 4, Theme::default(), 0);
         source.feed(b"\x1b[1;32mok\x1b[0m done\r\n\x1b[44m blue \x1b[0m\r\nlast");
         let (rows, cursor) = snapshot(&source);
-        let frame = termio_proto::Frame { seq: 1, columns: 30, lines: 4, full: true, rows: rows.iter().cloned().enumerate().map(|(i, r)| (i as u16, r)).collect(), cursor, title: None, input_seq: 0 };
+        let frame = termio_proto::Frame { seq: 1, columns: 30, lines: 4, full: true, scrolled: Vec::new(), rows: rows.iter().cloned().enumerate().map(|(i, r)| (i as u16, r)).collect(), cursor, title: None, input_seq: 0 };
         let mut client = Vt::new(30, 4, Theme::default(), 0);
         client.feed(&termio_proto::replay(&frame));
         for line in 0..4 {
@@ -95,5 +111,36 @@ mod tests {
         }
         assert_eq!(snapshot(&client).0, rows, "colours and styles survive too");
         assert_eq!(client.cursor().map(|c| (c.line as u16, c.column as u16)), cursor);
+    }
+
+    /// Output that scrolls off the agent's screen lands in the client's scrollback, in order,
+    /// over as many frames as it takes; the agent keeps none of it.
+    #[test]
+    fn scrolled_rows_reach_the_client_history() {
+        let mut source = Vt::new(20, 3, Theme::default(), 100);
+        let mut client = Vt::new(20, 3, Theme::default(), 100);
+        let send = |source: &mut Vt, client: &mut Vt, full: bool| {
+            let scrolled = scrolled(source);
+            let (rows, cursor) = snapshot(source);
+            let frame = termio_proto::Frame { seq: 1, columns: 20, lines: 3, full, scrolled, rows: rows.into_iter().enumerate().map(|(i, r)| (i as u16, r)).collect(), cursor, title: None, input_seq: 0 };
+            client.feed(&termio_proto::replay(&frame));
+        };
+        source.feed(b"one\r\ntwo");
+        send(&mut source, &mut client, true);
+        source.feed(b"\r\nthree\r\n\x1b[32mfour\x1b[0m\r\nfive\r\nsix");
+        send(&mut source, &mut client, false);
+        assert_eq!(source.history(), 0, "the agent emptied its history");
+        source.feed(b"\r\nseven");
+        send(&mut source, &mut client, false);
+        let text = |vt: &Vt, line: i32| {
+            let mut cells = Vec::new();
+            vt.grid_row(line, &mut cells);
+            cells.iter().map(|c| c.ch).collect::<String>().trim_end().to_owned()
+        };
+        let all: Vec<String> = (-(client.history() as i32)..3).map(|line| text(&client, line)).collect();
+        assert_eq!(all, ["one", "two", "three", "four", "five", "six", "seven"]);
+        let mut cells = Vec::new();
+        client.grid_row(-1, &mut cells);
+        assert_eq!(cells[0].fg, Theme::default().ansi[2], "history keeps its colours");
     }
 }

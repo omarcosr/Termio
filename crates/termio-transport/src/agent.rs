@@ -80,7 +80,14 @@ async fn start_agent(target: &Target, verifier: Arc<dyn Verifier>) -> Result<(So
     if output.contains("TERMIO-AGENT-MISSING") {
         return Err("termio-agent is not installed on this server; using plain SSH".into());
     }
-    let rendezvous = Rendezvous::parse(&output).ok_or_else(|| "the agent did not start; using plain SSH".to_owned())?;
+    let rendezvous = Rendezvous::parse(&output).ok_or_else(|| {
+        // A rendezvous line that does not parse comes from an agent of another protocol version.
+        if output.lines().any(|line| line.starts_with(Rendezvous::PREFIX)) {
+            "the agent on this server is outdated; install the agent again. Using plain SSH".to_owned()
+        } else {
+            "the agent did not start; using plain SSH".to_owned()
+        }
+    })?;
     let address = resolve(&target.host, rendezvous.port).ok_or_else(|| format!("cannot resolve {}", target.host))?;
     Ok((address, rendezvous))
 }

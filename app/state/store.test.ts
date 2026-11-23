@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { dropOnNewTab, dropOnPane, dropOnTab, editorLaunch, fileUri, freePath, joinPath, localName, parseQuickConnect, shortTitle, startDrag, ui } from "./store";
+import { dropOnNewTab, dropOnPane, dropOnTab, editorLaunch, fileUri, freeName, freePath, joinPath, localName, parseQuickConnect, planUpload, shortTitle, startDrag, ui } from "./store";
 import { size } from "../views/Files";
 
 describe("quick connect", () => {
@@ -13,6 +13,33 @@ describe("quick connect", () => {
   test("refuses text that is not an address", () => {
     expect(parseQuickConnect("two words")).toBeUndefined();
     expect(parseQuickConnect("")).toBeUndefined();
+  });
+});
+
+describe("uploading over an existing file", () => {
+  const older = { size: 100, modified: 1000 };
+  const same = { size: 100, modified: 2000 };
+  const bigger = { size: 250, modified: 2000 };
+  test("each action overwrites, resumes, renames or skips", () => {
+    expect(planUpload("overwrite", same, same)).toEqual({ offset: 0 });
+    expect(planUpload("newer", same, older)).toEqual({ offset: 0 });
+    expect(planUpload("newer", older, same)).toBeUndefined();
+    expect(planUpload("size", same, older)).toBeUndefined();
+    expect(planUpload("size", bigger, same)).toEqual({ offset: 0 });
+    expect(planUpload("sizeOrNewer", same, older)).toEqual({ offset: 0 });
+    expect(planUpload("sizeOrNewer", same, same)).toBeUndefined();
+    expect(planUpload("resume", bigger, same)).toEqual({ offset: 100 });
+    expect(planUpload("resume", same, same)).toBeUndefined();
+    expect(planUpload("resume", same, bigger)).toEqual({ offset: 0 });
+    expect(planUpload("rename", same, same)).toBe("rename");
+    expect(planUpload("skip", bigger, same)).toBeUndefined();
+  });
+
+  test("a renamed upload takes the first free numbered name", () => {
+    expect(freeName("main.go", new Set(["main.go"]))).toBe("main (1).go");
+    expect(freeName("main.go", new Set(["main.go", "main (1).go"]))).toBe("main (2).go");
+    expect(freeName("Makefile", new Set())).toBe("Makefile (1)");
+    expect(freeName(".bashrc", new Set())).toBe(".bashrc (1)");
   });
 });
 

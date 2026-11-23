@@ -14,7 +14,7 @@ mod screen;
 pub mod tls;
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use screen::snapshot;
+use screen::{scrolled, snapshot};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -168,13 +168,15 @@ impl Session {
     fn take(&self) -> Snapshot {
         let mut state = self.state();
         state.dirty = false;
+        let scrolled = scrolled(&mut state.vt);
         let (rows, cursor) = snapshot(&state.vt);
         let (columns, lines) = state.vt.size();
-        Snapshot { rows, cursor, title: state.title.take(), input_seq: state.input_seq, size: (columns as u16, lines as u16) }
+        Snapshot { scrolled, rows, cursor, title: state.title.take(), input_seq: state.input_seq, size: (columns as u16, lines as u16) }
     }
 }
 
 struct Snapshot {
+    scrolled: Vec<Row>,
     rows: Vec<Row>,
     cursor: Option<(u16, u16)>,
     title: Option<String>,
@@ -221,12 +223,19 @@ where
         // later with its newest state, instead of every intermediate one queueing up.
         let ready = unacked.is_none() && (dirty || first || exited.is_some());
         if ready && last.elapsed() >= MIN_FRAME_INTERVAL {
-            let Snapshot { rows, cursor, title, input_seq, size: now } = session.take();
+            let Snapshot { mut scrolled, rows, cursor, title, input_seq, size: now } = session.take();
             let full = first || now != size;
-            let changed = if full { rows.iter().cloned().enumerate().map(|(i, row)| (i as u16, row)).collect() } else { diff(&sent, &rows) };
+            // A resize reflows the client's own screen into its history, as it does here: those
+            // rows are not sent again. What scrolled before the first frame (while no client
+            // was attached) is new to the client and goes along.
+            if full && !first {
+                scrolled.clear();
+            }
+            // Scrolling moves every row on the client's screen, so all of them are repainted.
+            let changed = if full || !scrolled.is_empty() { rows.iter().cloned().enumerate().map(|(i, row)| (i as u16, row)).collect() } else { diff(&sent, &rows) };
             if full || !changed.is_empty() || title.is_some() {
                 seq += 1;
-                let frame = Frame { seq, columns: now.0, lines: now.1, full, rows: changed, cursor, title, input_seq };
+                let frame = Frame { seq, columns: now.0, lines: now.1, full, scrolled, rows: changed, cursor, title, input_seq };
                 if termio_proto::write(writer, &ServerMsg::Frame(frame)).await.is_err() {
                     break Ended::Detached;
                 }

@@ -667,6 +667,12 @@ pub fn call(operation: &str, request: &Value) -> Option<Result<Value, String>> {
         "agent.install" => text(request, "host").and_then(|host| install_agent(host.to_owned())),
         "audit.run" => text(request, "host").and_then(|host| run_audit(host.to_owned())),
         sftp if sftp.starts_with("sftp.") => sftp_call(sftp, request),
+        // A local file's size and modification time (seconds), to compare with a remote one.
+        "file.stat" => text(request, "path").and_then(|path| {
+            let meta = std::fs::metadata(path).map_err(|error| error.to_string())?;
+            let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs());
+            Ok(json!({ "size": meta.len(), "modified": modified, "directory": meta.is_dir() }))
+        }),
         _ => return None,
     })
 }
@@ -879,6 +885,8 @@ fn sftp_call(operation: &str, request: &Value) -> Result<Value, String> {
         "sftp.download" | "sftp.upload" => {
             let (sftp, remote, local) = (sftp_session(id)?, path("remote")?, PathBuf::from(path("local")?));
             let upload = operation == "sftp.upload";
+            // An upload that resumes: the bytes the remote file already has are not sent again.
+            let offset = request["offset"].as_u64().unwrap_or(0);
             sftp_job(job, move || async move {
                 let last = std::sync::Mutex::new(std::time::Instant::now());
                 let progress = |done: u64| {
@@ -888,7 +896,7 @@ fn sftp_call(operation: &str, request: &Value) -> Result<Value, String> {
                         events::emit(json!({ "type": "sftp.progress", "request": job, "done": done }));
                     }
                 };
-                let bytes = if upload { sftp.upload(&local, &remote, progress).await? } else { sftp.download(&remote, &local, progress).await? };
+                let bytes = if upload { sftp.upload_from(&local, &remote, offset, progress).await? } else { sftp.download(&remote, &local, progress).await? };
                 Ok(json!({ "bytes": bytes }))
             });
             Ok(json!({}))

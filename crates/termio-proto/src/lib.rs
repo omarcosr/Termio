@@ -16,7 +16,8 @@ use flate2::write::DeflateEncoder;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
-pub const VERSION: u32 = 1;
+/// 2: frames carry the rows that scrolled off the top, for the client's scrollback.
+pub const VERSION: u32 = 2;
 /// Larger messages are refused: a frame of a 500×200 screen fits with room to spare.
 pub const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 const DEFLATE_FROM: usize = 256;
@@ -41,6 +42,9 @@ pub struct Frame {
     pub lines: u16,
     /// Every row is included: the receiver starts from nothing.
     pub full: bool,
+    /// Rows that scrolled off the top since the previous frame, oldest first: the client pushes
+    /// them into its own scrollback before painting `rows`, which then hold every row.
+    pub scrolled: Vec<Row>,
     /// Changed rows by index.
     pub rows: Vec<(u16, Row)>,
     /// Row and column, or `None` when hidden.
@@ -200,10 +204,33 @@ fn sgr_color(out: &mut Vec<u8>, color: u32, base: u32, default: u32) {
     }
 }
 
+fn runs(out: &mut Vec<u8>, row: &Row) {
+    for run in row {
+        out.extend_from_slice(b"\x1b[0");
+        sgr_color(out, run.fg, 30, AGENT_FOREGROUND);
+        sgr_color(out, run.bg, 40, AGENT_BACKGROUND);
+        for (bit, code) in [(1, "1"), (2, "3"), (4, "4"), (8, "9")] {
+            if run.flags & bit != 0 {
+                out.push(b';');
+                out.extend_from_slice(code.as_bytes());
+            }
+        }
+        out.push(b'm');
+        out.extend_from_slice(run.text.as_bytes());
+    }
+}
+
 pub fn replay(frame: &Frame) -> Vec<u8> {
     let mut out = Vec::with_capacity(frame.rows.len() * 96);
     // Hide the cursor while painting, so it never flickers through the rows.
     out.extend_from_slice(b"\x1b[?25l");
+    // Each scrolled row is painted on the top line, then a line feed on the bottom line scrolls
+    // it into the history, as if the program's own output had pushed it there.
+    for row in &frame.scrolled {
+        out.extend_from_slice(b"\x1b[1;1H\x1b[0m\x1b[2K");
+        runs(&mut out, row);
+        out.extend_from_slice(b"\x1b[0m\x1b[9999;1H\n");
+    }
     if frame.full {
         // Home and erase below, not ED 2: a terminal like alacritty moves the screen ED 2 clears
         // into its scrollback, so every full frame (one per resize, as a soft keyboard opens or
@@ -213,19 +240,7 @@ pub fn replay(frame: &Frame) -> Vec<u8> {
     }
     for (index, row) in &frame.rows {
         let _ = write!(out, "\x1b[{};1H\x1b[0m\x1b[2K", index + 1);
-        for run in row {
-            out.extend_from_slice(b"\x1b[0");
-            sgr_color(&mut out, run.fg, 30, AGENT_FOREGROUND);
-            sgr_color(&mut out, run.bg, 40, AGENT_BACKGROUND);
-            for (bit, code) in [(1, "1"), (2, "3"), (4, "4"), (8, "9")] {
-                if run.flags & bit != 0 {
-                    out.push(b';');
-                    out.extend_from_slice(code.as_bytes());
-                }
-            }
-            out.push(b'm');
-            out.extend_from_slice(run.text.as_bytes());
-        }
+        runs(&mut out, row);
         out.extend_from_slice(b"\x1b[0m");
     }
     if let Some((line, column)) = frame.cursor {
@@ -254,7 +269,7 @@ mod tests {
         assert_eq!(decode::<ClientMsg>(&bytes[4..]).unwrap(), small);
 
         let rows: Vec<(u16, Row)> = (0..40).map(|line| (line, vec![run(&"the same text again ".repeat(6))])).collect();
-        let frame = ServerMsg::Frame(Frame { seq: 1, columns: 120, lines: 40, full: true, rows, cursor: Some((3, 4)), title: Some("t".into()), input_seq: 7 });
+        let frame = ServerMsg::Frame(Frame { seq: 1, columns: 120, lines: 40, full: true, scrolled: Vec::new(), rows, cursor: Some((3, 4)), title: Some("t".into()), input_seq: 7 });
         let bytes = encode(&frame);
         assert_eq!(bytes[4], 1);
         assert!(bytes.len() < 1500, "a repetitive screen deflates to {} bytes", bytes.len());
@@ -285,7 +300,7 @@ mod tests {
     #[test]
     fn replay_positions_rows_styles_and_the_cursor() {
         let bold = Run { text: "hi".into(), fg: 0xff0000, bg: 0x000000, flags: 1 | 4 };
-        let frame = Frame { seq: 2, columns: 10, lines: 3, full: false, rows: vec![(2, vec![bold])], cursor: Some((2, 2)), title: Some("x\x07y".into()), input_seq: 0 };
+        let frame = Frame { seq: 2, columns: 10, lines: 3, full: false, scrolled: Vec::new(), rows: vec![(2, vec![bold])], cursor: Some((2, 2)), title: Some("x\x07y".into()), input_seq: 0 };
         let text = String::from_utf8(replay(&frame)).unwrap();
         assert!(text.contains("\x1b[3;1H"));
         assert!(text.contains("\x1b[0;38;2;255;0;0;48;2;0;0;0;1;4mhi"));

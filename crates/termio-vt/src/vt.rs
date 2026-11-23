@@ -234,10 +234,27 @@ impl Vt {
         if line >= self.lines {
             return;
         }
+        self.cells(Line(line as i32 - self.display_offset() as i32), out);
+    }
+
+    /// The cells of grid line `line` (negative is history, `-1` the newest), left to right.
+    pub fn grid_row(&self, line: i32, out: &mut Vec<CellView>) {
+        out.clear();
+        if line >= self.lines as i32 || line < -(self.history() as i32) {
+            return;
+        }
+        self.cells(Line(line), out);
+    }
+
+    /// Drops the scrollback. The view returns to the screen.
+    pub fn clear_history(&mut self) {
+        self.term.grid_mut().clear_history();
+    }
+
+    fn cells(&self, grid_line: Line, out: &mut Vec<CellView>) {
         let shared = self.shared();
         let theme = &shared.theme;
         let grid = self.term.grid();
-        let grid_line = Line(line as i32 - grid.display_offset() as i32);
         let colors = self.term.colors();
         let selection = self.term.selection.as_ref().and_then(|selection| selection.to_range(&self.term));
         let resolve = |color: ansi::Color| match color {

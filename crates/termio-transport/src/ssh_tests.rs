@@ -189,6 +189,17 @@ fn sftp_lists_uploads_downloads_and_renames() {
         let modes: Vec<u32> = sftp.list("/home/termio").await.unwrap().iter().map(|entry| entry.mode).collect();
         assert_eq!(modes, [0o750, 0o600]);
         assert!(sftp.chmod("/home/termio/missing", 0o600).await.is_err());
+        // A copy that stopped short resumes: only the rest is sent, after what is there.
+        let half = &payload[..300_000];
+        std::fs::write(dir.join("half.bin"), half).unwrap();
+        sftp.upload(&dir.join("half.bin"), "/home/termio/partial.bin", |_| {}).await.unwrap();
+        let first = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let resumed = sftp.upload_from(&local, "/home/termio/partial.bin", half.len() as u64, |done| { first.fetch_min(done, Ordering::SeqCst); }).await.unwrap();
+        assert_eq!(resumed, payload.len() as u64);
+        assert!(first.load(Ordering::SeqCst) > half.len() as u64, "progress counts from where it resumed");
+        sftp.download("/home/termio/partial.bin", &dir.join("partial.bin"), |_| {}).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("partial.bin")).unwrap(), payload);
+        sftp.remove("/home/termio/partial.bin", false).await.unwrap();
         sftp.rename("/home/termio/data.bin", "/home/termio/renamed.bin").await.unwrap();
         let back = dir.join("down.bin");
         sftp.download("/home/termio/renamed.bin", &back, |_| {}).await.unwrap();

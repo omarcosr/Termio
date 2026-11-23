@@ -1,5 +1,5 @@
 import { Column, Modal, Pressable, Row, Scroll, Text, clipboard, viewport } from "@tarve/core";
-import { browse, chmodEntry, dialogs, editRemote, refresh, toast, joinPath, makeDirectory, openLocalFile, removeEntry, renameEntry, saveDownload, ui, upload, uploadEdited, type FilesInfo, type RemoteEntry, type Transfer } from "../state/store";
+import { answerConflict, browse, chmodEntry, CONFLICT_ACTIONS, dialogs, editRemote, refresh, toast, joinPath, makeDirectory, openLocalFile, removeEntry, renameEntry, saveDownload, ui, uploadEdited, uploadFiles, type ConflictAction, type FileFacts, type FilesInfo, type RemoteEntry, type Transfer } from "../state/store";
 import { Glyph, type IconId } from "../ui/icons";
 import { compact, dialogWidth, touch, Action, ANDROID, Hint, IconAction, Label, TextField, mono } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
@@ -33,7 +33,7 @@ function when(seconds: number): string {
 }
 
 async function pickUpload(files: FilesInfo) {
-  for (const local of await dialogs.open()) upload(files, local);
+  await uploadFiles(files, await dialogs.open());
 }
 
 /** Goes to a typed path: absolute, ~ for home, or relative to the folder shown. */
@@ -506,12 +506,132 @@ function PermissionsDialog() {
   );
 }
 
-/** The file browser's right-click menu and permissions dialog, drawn over the whole window (Root). */
+export const CONFLICT_LABELS = (): Record<ConflictAction, string> => ({
+  overwrite: t("Overwrite"),
+  newer: t("Overwrite if newer"),
+  size: t("Overwrite if the size is different"),
+  sizeOrNewer: t("Overwrite if the size is different or the source is newer"),
+  resume: t("Resume"),
+  rename: t("Rename"),
+  skip: t("Skip"),
+});
+
+function Radio({ id, on, label, onPick }: { id: string; on: boolean; label: string; onPick: () => void }) {
+  return (
+    <Pressable
+      id={id}
+      focusable
+      control={{ role: "radio", label, checked: on }}
+      onClick={onPick}
+      onKeyDown={key => { if (key === " " || key === "Enter") onPick(); }}
+      style={{ direction: "row", align: "center", gap: 10, minHeight: touch() ? 40 : 30, padding: { left: 8, right: 8 }, radius: radius.control, cursor: "pointer", hover: { background: color.raised } }}
+    >
+      <Row align="center" justify="center" style={{ width: 16, height: 16, radius: 8, shrink: 0, borderColor: on ? color.accent : color.lineStrong, borderWidth: on ? 5 : 1 }} />
+      <Text size={13} color={color.text} style={{ flex: 1, minWidth: 0 }}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function CheckRow({ id, on, label, disabled, onToggle }: { id: string; on: boolean; label: string; disabled?: boolean; onToggle: () => void }) {
+  const toggle = () => { if (!disabled) onToggle(); };
+  return (
+    <Pressable
+      id={id}
+      focusable={!disabled}
+      control={{ role: "checkbox", label, checked: on }}
+      onClick={toggle}
+      onKeyDown={key => { if (key === " " || key === "Enter") toggle(); }}
+      style={{ direction: "row", align: "center", gap: 10, minHeight: touch() ? 40 : 30, padding: { left: 8, right: 8 }, radius: radius.control, cursor: disabled ? "default" : "pointer", opacity: disabled ? 0.45 : 1, hover: { background: disabled ? "transparent" : color.raised } }}
+    >
+      <Row align="center" justify="center" style={{ width: 16, height: 16, radius: 4, shrink: 0, borderColor: on ? color.accent : color.lineStrong, borderWidth: 1, background: on ? color.accentSoft : "transparent" }}>
+        {on ? <Glyph name="check" size={11} color={color.accent} strokeWidth={2.5} /> : null}
+      </Row>
+      <Text size={13} color={color.text} style={{ flex: 1, minWidth: 0 }}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function FileFactsView({ label, path, facts }: { label: string; path: string; facts: FileFacts }) {
+  return (
+    <Column gap={6}>
+      <Label>{label}</Label>
+      {/* A long path keeps its end, where the file and its folder are. */}
+      <Text size={12.5} color={color.text} style={{ ...mono, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 }}>{path.length > 42 ? `…${path.slice(-41)}` : path}</Text>
+      <Row gap={10} align="center">
+        <Glyph name="file" size={22} color={color.muted} />
+        <Column gap={2}>
+          <Text size={12.5} color={color.text}>{facts.size < 1024 ? size(facts.size) : `${facts.size.toLocaleString(locale())} B · ${size(facts.size)}`}</Text>
+          <Text size={12.5} color={color.muted}>{facts.modified ? new Date(facts.modified * 1000).toLocaleString(locale()) : t("Unknown date")}</Text>
+        </Column>
+      </Row>
+    </Column>
+  );
+}
+
+/** An upload over a file the folder already has: overwrite (always or on a condition), resume, rename or skip. */
+function UploadConflictDialog() {
+  const open = ui.uploadConflict;
+  const narrow = compact();
+  const labels = CONFLICT_LABELS();
+  const ok = () => { if (open) answerConflict({ action: open.action, rename: open.rename, always: open.always, queueOnly: open.queueOnly }); };
+  const renameValid = !open || open.action !== "rename" || (open.rename.trim() !== "" && !/[\\/]/.test(open.rename));
+  return (
+    <Modal
+      open={open !== undefined}
+      onOpenChange={next => { if (!next) answerConflict(undefined); }}
+      title={t("The file already exists")}
+      width={dialogWidth(820)}
+      closeOnEscape
+      footer={
+        <Row gap={8} justify="end">
+          <Action label={t("Cancel")} onClick={() => answerConflict(undefined)} />
+          <Action tone="primary" label={t("OK")} disabled={!renameValid} onClick={ok} />
+        </Row>
+      }
+    >
+      {open ? (
+        <Row gap={20} align="start" style={{ direction: narrow ? "column" : "row" }}>
+          <Column gap={14} flex={1} style={{ minWidth: 0 }}>
+            <Text size={13} color={color.text}>{t("The file already exists. Choose an action.")}</Text>
+            <FileFactsView label={t("Source file")} path={open.local} facts={open.source} />
+            <FileFactsView label={t("Target file")} path={open.remote} facts={open.target} />
+          </Column>
+          <Column gap={8} flex={1.3} style={{ minWidth: 0 }}>
+            <Column gap={2} style={{ padding: 6, radius: radius.panel, borderColor: color.line, borderWidth: 1 }}>
+              <Row style={{ padding: { left: 8, top: 2, bottom: 4 } }}><Label>{t("Action")}</Label></Row>
+              {CONFLICT_ACTIONS.map(action => (
+                <Column key={action}>
+                  <Radio id={`upload-conflict-${action}`} on={open.action === action} label={labels[action]} onPick={() => { open.action = action; refresh(); }} />
+                  {/* The new name goes right under its choice. */}
+                  {action === "rename" && open.action === "rename" ? (
+                    <Row style={{ padding: { left: 34, right: 8, top: 2, bottom: 4 } }}>
+                      <TextField id="upload-conflict-name" value={open.rename} onChange={value => { open.rename = value; refresh(); }} onSubmit={() => { if (renameValid) ok(); }} style={{ flex: 1, ...mono, fontSize: 12.5 }} />
+                    </Row>
+                  ) : null}
+                </Column>
+              ))}
+            </Column>
+            <CheckRow id="upload-conflict-always" on={open.always} label={t("Always use this action")} onToggle={() => { open.always = !open.always; refresh(); }} />
+            <Row style={{ padding: { left: 24 } }}>
+              <Column flex={1}>
+                <CheckRow id="upload-conflict-queue" on={open.queueOnly} disabled={!open.always} label={t("Apply only to the current queue")} onToggle={() => { open.queueOnly = !open.queueOnly; refresh(); }} />
+              </Column>
+            </Row>
+            {open.always && !open.queueOnly ? <Hint>{t("Saved in Settings, under Transfers, where it can be set back to asking.")}</Hint> : null}
+          </Column>
+        </Row>
+      ) : null}
+    </Modal>
+  );
+}
+
+/** The file browser's right-click menu and dialogs, drawn over the whole window (Root). */
 export function FileOverlays() {
   return (
     <>
       <FileMenu />
       <PermissionsDialog />
+      <UploadConflictDialog />
     </>
   );
 }

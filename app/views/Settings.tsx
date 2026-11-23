@@ -5,6 +5,7 @@ import { Glyph, type IconId } from "../ui/icons";
 import { Action, ANDROID, compact, dialogWidth, IconAction, mono, relativeTime, Segments, TextField, WINDOWS } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
 import { t, type LanguageChoice } from "../i18n";
+import { CONFLICT_LABELS } from "./Files";
 
 /** Android ships few monospace faces; the desktop list names fonts it never has. */
 const ANDROID_FAMILIES = ["Droid Sans Mono", "Cutive Mono"];
@@ -202,7 +203,17 @@ function TransferSettingsPage() {
           <Action icon="folder" label={t("Choose…")} onClick={() => { void chooseDownloadFolder(); }} />
         </Row>
       </Setting>
-      <Setting label={t("Default editor")} hint={t("Opens remote files picked with Open in the editor: the program's path, optionally with arguments. Empty: the system's app for the file type.")} stacked>
+      <Setting label={t("If an uploaded file already exists")} hint={settings.uploadConflict && settings.uploadConflict !== "ask" ? t("Every upload over an existing file does this, as chosen with Always use this action.") : t("A dialog asks each time: overwrite, resume, rename or skip.")}>
+          {settings.uploadConflict && settings.uploadConflict !== "ask" ? (
+            <Row gap={8} align="center">
+              <Text size={12.5} weight={600} color={color.muted}>{CONFLICT_LABELS()[settings.uploadConflict]}</Text>
+              <Action label={t("Ask each time")} onClick={() => saveTransferSettings({ uploadConflict: "ask" })} />
+            </Row>
+          ) : (
+            <Text size={12.5} weight={600} color={color.muted}>{t("Ask each time")}</Text>
+          )}
+        </Setting>
+        <Setting label={t("Default editor")} hint={t("Opens remote files picked with Open in the editor: the program's path, optionally with arguments. Empty: the system's app for the file type.")} stacked>
         <Row gap={8} align="center">
           <TextField id="default-editor" value={settings.editor} placeholder={t("System app")} onChange={editor => saveTransferSettings({ editor }, true)} style={{ flex: 1, ...mono, fontSize: 12.5 }} />
           <Action icon="file" label={t("Choose…")} onClick={() => { void chooseEditor(); }} />

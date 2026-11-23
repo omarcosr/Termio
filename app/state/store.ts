@@ -205,6 +205,8 @@ export const ui = store({
   fingerprint: false,
   /** Where downloads go and what opens a file to edit. */
   transferSettings: { download: "ask", folder: "", editor: "" } as TransferSettings,
+  /** An upload whose file already exists in the folder: the dialog asks what to do. */
+  uploadConflict: undefined as UploadConflict | undefined,
 });
 
 /** Native file pickers, provided by the app handle once the window is up. */
@@ -963,8 +965,142 @@ export function download(files: FilesInfo, entry: RemoteEntry, local: string): P
 
 /** Sends a local file into the folder shown, or over `remote` when given. */
 export function upload(files: FilesInfo, local: string, remote?: string): void {
-  const name = local.split(/[\\/]/).pop()!;
-  void transfer(files, "up", name, { local, remote: remote ?? joinPath(files.path, name) });
+  void transfer(files, "up", baseName(local), { local, remote: remote ?? joinPath(files.path, baseName(local)) });
+}
+
+function baseName(path: string): string {
+  return path.split(/[\\/]/).pop()!;
+}
+
+/** What an upload does when the folder already has a file of that name. */
+export type ConflictAction = "overwrite" | "newer" | "size" | "sizeOrNewer" | "resume" | "rename" | "skip";
+
+export const CONFLICT_ACTIONS: readonly ConflictAction[] = ["overwrite", "newer", "size", "sizeOrNewer", "resume", "rename", "skip"];
+
+export interface FileFacts {
+  size: number;
+  /** Seconds since the epoch; 0 when unknown. */
+  modified: number;
+}
+
+export interface UploadConflict {
+  local: string;
+  remote: string;
+  source: FileFacts;
+  target: FileFacts;
+  action: ConflictAction;
+  /** The name a renamed upload takes. */
+  rename: string;
+  /** Answer every later conflict the same way. */
+  always: boolean;
+  /** `always` lasts only for the files picked together, not for later uploads. */
+  queueOnly: boolean;
+}
+
+export type ConflictAnswer = Pick<UploadConflict, "action" | "rename" | "always" | "queueOnly">;
+
+let conflictAnswer: ((answer: ConflictAnswer | undefined) => void) | undefined;
+
+/** Closes the dialog: an answer, or `undefined` to cancel the rest of the uploads. */
+export function answerConflict(answer: ConflictAnswer | undefined): void {
+  const resolve = conflictAnswer;
+  conflictAnswer = undefined;
+  ui.uploadConflict = undefined;
+  render();
+  resolve?.(answer);
+}
+
+function askConflict(conflict: UploadConflict): Promise<ConflictAnswer | undefined> {
+  conflictAnswer?.(undefined);
+  ui.uploadConflict = conflict;
+  render();
+  return new Promise(resolve => { conflictAnswer = resolve; });
+}
+
+/** `name (1).ext`, `name (2).ext`… : the first that is not in `taken`. */
+export function freeName(name: string, taken: ReadonlySet<string>): string {
+  const dot = name.lastIndexOf(".");
+  const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+  for (let n = 1; ; n++) {
+    const candidate = `${stem} (${n})${ext}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
+/** Where an upload goes under `action`: the remote path and the byte to start from, or none to skip it. */
+export function planUpload(action: ConflictAction, source: FileFacts, target: FileFacts): { offset: number } | "rename" | undefined {
+  const newer = source.modified > target.modified;
+  const differs = source.size !== target.size;
+  switch (action) {
+    case "overwrite": return { offset: 0 };
+    case "newer": return newer ? { offset: 0 } : undefined;
+    case "size": return differs ? { offset: 0 } : undefined;
+    case "sizeOrNewer": return differs || newer ? { offset: 0 } : undefined;
+    // Resumes a copy that stopped short; one as big or bigger is not a part of this file.
+    case "resume": return target.size < source.size ? { offset: target.size } : target.size === source.size ? undefined : { offset: 0 };
+    case "rename": return "rename";
+    case "skip": return undefined;
+  }
+}
+
+/**
+ * Sends local files into the folder shown, one after another. A file the folder already has
+ * is answered by the saved choice, by the choice kept for these files, or by asking.
+ */
+export async function uploadFiles(files: FilesInfo, locals: string[]): Promise<void> {
+  if (locals.length === 0) return;
+  const dir = files.path;
+  let entries: RemoteEntry[];
+  try {
+    // Listed now, not taken from the screen: the folder may have changed since it was shown.
+    entries = await sftpRequest<RemoteEntry[]>("sftp.list", { id: files.id, path: dir });
+  } catch (error) {
+    return toast(message(error), "error");
+  }
+  const taken = new Set(entries.map(entry => entry.name));
+  let kept: ConflictAction | undefined;
+  let skipped = 0;
+  for (const local of locals) {
+    const name = baseName(local);
+    const existing = entries.find(entry => entry.name === name);
+    if (!existing) {
+      taken.add(name);
+      void transfer(files, "up", name, { local, remote: joinPath(dir, name) });
+      continue;
+    }
+    if (existing.directory) {
+      toast(t("{name} is a folder on the server; not sent", { name }), "error");
+      continue;
+    }
+    const stat = attempt(() => core().call<FileFacts>({ op: "file.stat", path: local }));
+    if (!stat) {
+      toast(ui.error ?? t("Could not read {name}", { name }), "error");
+      continue;
+    }
+    const target: FileFacts = { size: existing.size, modified: existing.modified };
+    const saved = ui.transferSettings.uploadConflict;
+    let action = kept ?? (saved && saved !== "ask" ? saved : undefined);
+    let rename = freeName(name, taken);
+    if (!action) {
+      const answer = await askConflict({ local, remote: joinPath(dir, name), source: stat, target, action: "overwrite", rename, always: false, queueOnly: false });
+      if (!answer) break;
+      action = answer.action;
+      if (answer.action === "rename" && answer.rename.trim()) rename = answer.rename.trim();
+      if (answer.always) {
+        kept = action;
+        if (!answer.queueOnly) saveTransferSettings({ uploadConflict: action });
+      }
+    }
+    const plan = planUpload(action, stat, target);
+    if (!plan) {
+      skipped++;
+      continue;
+    }
+    const remote = plan === "rename" ? joinPath(dir, rename) : joinPath(dir, name);
+    taken.add(plan === "rename" ? rename : name);
+    void transfer(files, "up", plan === "rename" ? rename : name, { local, remote, offset: plan === "rename" ? 0 : plan.offset });
+  }
+  if (skipped) toast(plural(skipped, "{count} file skipped", "{count} files skipped"));
 }
 
 // --- Downloads and editing -------------------------------------------------------------------
@@ -977,6 +1113,8 @@ export interface TransferSettings {
   folder: string;
   /** The program that opens a file to edit (path, optionally with arguments); empty for the system's app. */
   editor: string;
+  /** What an upload does over an existing file: `ask`, or the choice made with "Always use this action". */
+  uploadConflict?: "ask" | ConflictAction;
 }
 
 const DEFAULT_TRANSFERS: TransferSettings = { download: "ask", folder: "", editor: "" };

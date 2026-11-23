@@ -571,11 +571,27 @@ impl Sftp {
     }
 
     pub async fn upload(&self, local: &std::path::Path, remote: &str, progress: impl Fn(u64)) -> Result<u64, String> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        self.upload_from(local, remote, 0, progress).await
+    }
+
+    /// Sends a local file from byte `offset` on, writing it at the same place in the remote file:
+    /// 0 replaces the remote file, more resumes one that stopped short. Returns the full size sent.
+    pub async fn upload_from(&self, local: &std::path::Path, remote: &str, offset: u64, progress: impl Fn(u64)) -> Result<u64, String> {
+        use russh_sftp::protocol::OpenFlags;
+        use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
         let mut source = tokio::fs::File::open(local).await.map_err(|error| error.to_string())?;
-        let mut target = self.session.create(remote).await.map_err(|error| error.to_string())?;
+        let mut target = if offset == 0 {
+            self.session.create(remote).await
+        } else {
+            self.session.open_with_flags(remote, OpenFlags::WRITE).await
+        }
+        .map_err(|error| error.to_string())?;
+        if offset > 0 {
+            source.seek(std::io::SeekFrom::Start(offset)).await.map_err(|error| error.to_string())?;
+            target.seek(std::io::SeekFrom::Start(offset)).await.map_err(|error| error.to_string())?;
+        }
         let mut buffer = vec![0u8; 256 * 1024];
-        let mut done = 0u64;
+        let mut done = offset;
         loop {
             let read = source.read(&mut buffer).await.map_err(|error| error.to_string())?;
             if read == 0 {
