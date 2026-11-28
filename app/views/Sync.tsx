@@ -68,7 +68,7 @@ function R2Form() {
   return (
     <Column gap={14}>
       <Segments value={cf.mode} options={[{ value: "cloudflare", label: t("Sign in with a token") }, { value: "manual", label: t("Access keys") }] as const} onChange={mode => { cf.mode = mode; }} />
-      {cf.mode === "cloudflare" ? <CloudflareConnect onPick={form => { if (configureSync({ ...form, provider: "r2" })) done(); }} selected={target?.bucket} askName /> : (
+      {cf.mode === "cloudflare" ? <CloudflareConnect onPick={form => { void configureSync({ ...form, provider: "r2" }).then(ok => { if (ok) done(); }); }} selected={target?.bucket} askName /> : (
         <Column gap={14}>
           <Field label={t("Cloudflare account ID")} value={r2.account} placeholder={t("32-character account ID")} monospace onChange={value => { r2.account = value; }} />
           <Field label={t("Bucket")} value={r2.bucket} placeholder="termio-vault" monospace onChange={value => { r2.bucket = value; }} />
@@ -82,7 +82,7 @@ function R2Form() {
               tone="primary"
               label={ui.busy ? t("Checking…") : target ? t("Save and sync") : t("Connect {provider}", { provider: "R2" })}
               disabled={ui.busy || !r2.account || !r2.bucket || !r2.accessKey || (!r2.secretKey && !target?.hasSecretKey)}
-              onClick={() => { if (configureSync({ provider: "r2", account: r2.account, bucket: r2.bucket, accessKey: r2.accessKey, secretKey: r2.secretKey, name: target?.name ?? ui.syncTargets.s3?.name })) done(); }}
+              onClick={() => { void configureSync({ provider: "r2", account: r2.account, bucket: r2.bucket, accessKey: r2.accessKey, secretKey: r2.secretKey, name: target?.name ?? ui.syncTargets.s3?.name }).then(ok => { if (ok) done(); }); }}
             />
           </Row>
         </Column>
@@ -110,7 +110,7 @@ function S3Form() {
           label={ui.busy ? t("Checking…") : target ? t("Save and sync") : t("Connect {provider}", { provider: "S3" })}
           disabled={ui.busy || !s3.bucket.trim() || !s3.accessKey.trim() || (!s3.secretKey && !target?.hasSecretKey)}
           // The same vault object in every bucket: S3 takes the name the R2 bucket already uses.
-          onClick={() => { if (configureSync({ provider: "s3", bucket: s3.bucket, region: s3.region || undefined, accessKey: s3.accessKey, secretKey: s3.secretKey, name: target?.name ?? ui.syncTargets.r2?.name })) editing.s3 = false; }}
+          onClick={() => { void configureSync({ provider: "s3", bucket: s3.bucket, region: s3.region || undefined, accessKey: s3.accessKey, secretKey: s3.secretKey, name: target?.name ?? ui.syncTargets.r2?.name }).then(ok => { if (ok) editing.s3 = false; }); }}
         />
       </Row>
     </Column>

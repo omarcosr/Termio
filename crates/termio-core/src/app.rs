@@ -172,35 +172,43 @@ fn sync_all(configs: &[R2Config]) -> (termio_sync::Report, Vec<String>) {
         }
     }
     let refs: Vec<&dyn termio_sync::Store> = stores.iter().map(|(_, store)| store as &dyn termio_sync::Store).collect();
-    // The vault stays locked for the whole sync: a few round trips on a slow link, during which
-    // edits wait rather than race the merge.
-    let synced = with_vault(|vault| Ok(termio_sync::sync_all(vault, &refs)));
-    match synced {
-        Ok((total, results)) => {
-            for ((provider, _), result) in stores.iter().zip(results) {
-                if let Err(error) = result {
-                    errors.push(format!("{provider}: {error}"));
-                }
-            }
-            (total, errors)
+    let (total, results) = termio_sync::sync_all(&mut Shared, &refs);
+    for ((provider, _), result) in stores.iter().zip(results) {
+        if let Err(error) = result {
+            errors.push(format!("{provider}: {error}"));
         }
-        Err(error) => {
-            errors.push(error);
-            (termio_sync::Report::default(), errors)
-        }
+    }
+    (total, errors)
+}
+
+/// The shared vault as a sync reaches it: locked for each merge and save, never across a bucket
+/// round trip, so the UI's calls do not wait on the network.
+struct Shared;
+
+impl termio_sync::Access for Shared {
+    fn with(&mut self, step: &mut dyn FnMut(&mut Vault) -> Result<(), termio_sync::SyncError>) -> Result<(), termio_sync::SyncError> {
+        step(vault().as_mut().ok_or(termio_sync::SyncError::Locked)?)
     }
 }
 
-/// Runs a sync on a thread of its own; the result arrives as a `sync` event.
+/// Set by every request for a sync; a running sync goes once more when it finds it set.
+static AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// Runs a sync on a thread of its own; the result arrives as a `sync` event. A change made while
+/// one runs may be missing from its upload, so that sync runs again instead of starting another.
 fn sync_in_background() {
-    let configs = vault().as_ref().map(sync_configs).unwrap_or_default();
-    if configs.is_empty() || SYNCING.swap(true, Ordering::AcqRel) {
+    if vault().as_ref().is_none_or(|vault| sync_configs(vault).is_empty()) {
         return;
     }
-    events::emit(json!({ "type": "sync", "state": "running" }));
-    std::thread::spawn(move || {
+    AGAIN.store(true, Ordering::Release);
+    if SYNCING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| loop {
+        AGAIN.store(false, Ordering::Release);
+        events::emit(json!({ "type": "sync", "state": "running" }));
+        let configs = vault().as_ref().map(sync_configs).unwrap_or_default();
         let (report, errors) = sync_all(&configs);
-        SYNCING.store(false, Ordering::Release);
         if report.pulled > 0 {
             events::emit(json!({ "type": "records.changed" }));
         }
@@ -208,6 +216,12 @@ fn sync_in_background() {
             events::emit(json!({ "type": "sync", "state": "done", "pulled": report.pulled, "pushed": report.pushed }));
         } else {
             events::emit(json!({ "type": "sync", "state": "error", "message": errors.join("; ") }));
+        }
+        SYNCING.store(false, Ordering::Release);
+        // A request that came in after the flag was cleared above either starts its own thread or
+        // left AGAIN set for this one; never both, never neither.
+        if !AGAIN.load(Ordering::Acquire) || SYNCING.swap(true, Ordering::AcqRel) {
+            break;
         }
     });
 }
@@ -341,7 +355,7 @@ pub fn call(operation: &str, request: &Value) -> Option<Result<Value, String>> {
             })?;
             for config in config {
                 let store = R2Store::new(&config)?;
-                with_vault(|vault| termio_sync::publish_envelope(vault, &store).map_err(|error| format!("{}: {error}", config.provider())))?;
+                termio_sync::publish_envelope(&mut Shared, &store).map_err(|error| format!("{}: {error}", config.provider()))?;
             }
             Ok(json!({}))
         }),
@@ -400,11 +414,8 @@ pub fn call(operation: &str, request: &Value) -> Option<Result<Value, String>> {
             let config = r2_from(request)?;
             // Check the credentials and claim the bucket before saving them.
             let store = R2Store::new(&config)?;
-            let report = with_vault(|vault| {
-                let report = termio_sync::sync(vault, &store).map_err(|error| error.to_string())?;
-                put(vault, "settings", Some(target_id(&config)), sync_settings(&config))?;
-                Ok(report)
-            })?;
+            let report = termio_sync::sync(&mut Shared, &store).map_err(|error| error.to_string())?;
+            with_vault(|vault| put(vault, "settings", Some(target_id(&config)), sync_settings(&config)))?;
             // The new bucket's settings, and what it held, go to the other buckets.
             sync_in_background();
             Ok(json!({ "pulled": report.pulled, "pushed": report.pushed }))

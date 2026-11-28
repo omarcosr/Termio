@@ -30,7 +30,7 @@ import {
   hoverDrop,
   startDrag,
   type DropZone,
-  dismissFault, refresh, saveAppearance } from "../state/store";
+  dismissFault, fieldId, refresh, releaseFocus, saveAppearance } from "../state/store";
 import type { DragEndEvent } from "@tarve/core";
 import { Glyph, type IconId } from "../ui/icons";
 import { ANDROID, touch, Action, compact, dialogWidth, IconAction, mono, TextField, Hint, Label } from "../ui/kit";
@@ -725,7 +725,7 @@ function TerminalTab({ tab, visible }: { tab: Tab; visible: boolean }) {
               {/* Not focusable: the keys belong to the terminal, and a focused Pressable would take
                   Enter and Space as clicks (and show its ring for them). Splits mark the focused
                   pane with the border above instead. */}
-              <Pressable flex={1} focusable={false} onClick={() => { focusPane(session); if (touch() && tapOpensKeyboard(session)) openKeyboard(session); }} onPinch={pinchFont} style={{ position: "relative", cursor: "default", padding: { left: index === 0 ? 3 : 0 }, background: color.terminal, radius: 0 }}>
+              <Pressable flex={1} focusable={false} onClick={() => { focusPane(session); if (ui.termSearch?.session === session) releaseFocus("term-search"); if (touch() && tapOpensKeyboard(session)) openKeyboard(session); }} onPinch={pinchFont} style={{ position: "relative", cursor: "default", padding: { left: index === 0 ? 3 : 0 }, background: color.terminal, radius: 0 }}>
                 <TerminalPane session={session} />
                 <SessionOverlay info={info} />
                 {touch() ? <SelectionOverlay session={session} /> : null}
@@ -941,7 +941,7 @@ function TermSearch() {
         radius: 8,
       }}
     >
-      <TextField id="term-search" value={search.query} onChange={setTermQuery} placeholder={t("Find")} style={{ width: compact() ? 140 : 240, height: 28 }} />
+      <TextField id={fieldId("term-search")} value={search.query} onChange={setTermQuery} placeholder={t("Find")} style={{ width: compact() ? 140 : 240, height: 28 }} />
       <Text size={11} color={color.faint} style={{ whiteSpace: "nowrap" }}>{t("{count} matches", { count: search.count })}</Text>
       <IconAction icon="x" label={t("Close search")} size={24} onClick={closeTermSearch} />
     </Row>

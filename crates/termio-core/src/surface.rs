@@ -7,7 +7,7 @@ use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
-use termio_render::{Canvas, Fonts, PresentError, Presenter, Rect};
+use termio_render::{Canvas, Fonts, Opener, PresentError, Presenter, Rect};
 
 /// What a session draws. Called on the render thread only.
 pub trait Scene: Send + Sync {
@@ -18,7 +18,7 @@ pub trait Scene: Send + Sync {
 }
 
 pub enum Message {
-    Attach { presenter: Box<dyn Presenter>, width: u32, height: u32, scale: f32 },
+    Attach { open: Opener, width: u32, height: u32, scale: f32 },
     Resize { width: u32, height: u32, scale: f32 },
     Detach,
     /// Lay out again at the current size: the font or its size changed.
@@ -89,13 +89,19 @@ fn run(session: u32, scene: Arc<dyn Scene>, rx: Receiver<Message>, pending: Arc<
         let mut quit = false;
         for message in std::iter::once(first).chain(rx.try_iter()) {
             match message {
-                Message::Attach { presenter: attached, width, height, scale } => {
+                Message::Attach { open, width, height, scale } => {
                     size = (width, height, scale);
                     canvas.resize(width, height);
                     scene.layout(width, height, scale, &mut fonts().lock().unwrap_or_else(|p| p.into_inner()));
-                    presenter = Some(attached);
+                    presenter = match open() {
+                        Ok(attached) => Some(attached),
+                        Err(error) => {
+                            report(&error);
+                            None
+                        }
+                    };
                     full = true;
-                    announce = true;
+                    announce = presenter.is_some();
                 }
                 Message::Resize { width, height, scale } => {
                     size = (width, height, scale);

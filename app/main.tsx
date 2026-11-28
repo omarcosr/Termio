@@ -22,7 +22,7 @@ import {
   openLocal,
   setRenderer,
   split,
-  ui, biometrics, closeTermSearch, openTermSearch, setTermQuery, stepTermSearch, reportFault } from "./state/store";
+  ui, biometrics, closeTermSearch, openTermSearch, releaseFocus, setTermQuery, stepTermSearch, reportFault } from "./state/store";
 import { color, font, isLight } from "./ui/tokens";
 import { handleBack, middleClickTab, Root } from "./views/Shell";
 import { cancelPath, closeFileMenu, pressPath } from "./views/Files";
@@ -65,6 +65,7 @@ dialogs.open = async () => (await app.openFilesDialog({ title: t("Upload files")
 dialogs.save = async name => (await app.saveFileDialog({ title: t("Save as"), fileName: name })) ?? undefined;
 dialogs.folder = async title => (await app.openFolderDialog({ title })) ?? undefined;
 dialogs.focus = id => app.focus(id);
+dialogs.settle = ids => app.layoutAsync(ids);
 biometrics.authenticate = async reason => {
   const result = await authenticate({ reason });
   return { supported: result.supported, success: result.success, error: result.code === "canceled" ? undefined : result.error };
@@ -99,11 +100,12 @@ app.update();
  * App shortcuts. Inside a terminal they all take Shift, because Ctrl+W, Ctrl+L, Ctrl+K and
  * Ctrl+N already mean something to shells and editors. Returns true when the key was used.
  */
-function shortcut(event: KeyInput): boolean {
+function shortcut(event: KeyInput & { id: string | null }): boolean {
   if (event.phase !== "down" || ui.phase !== "ready") return false;
   const key = event.key.toLowerCase();
-  // The search bar is modal while it is open: Enter walks the matches, Escape closes it.
-  if (ui.termSearch) {
+  // While its field has the focus the search bar takes the keys: Enter walks the matches, Escape
+  // closes it. A click on the terminal hands the keys back to the pane, the bar staying open.
+  if (ui.termSearch && event.id === "term-search") {
     if (key === "enter") {
       stepTermSearch(event.shiftKey);
       app.update();
@@ -116,6 +118,11 @@ function shortcut(event: KeyInput): boolean {
     }
     // Everything else typed here belongs to the search field, not to the pane behind it.
     if (!event.ctrlKey && !event.metaKey) return true;
+  }
+  // Escape leaves the host filter: Tarve keeps a field focused until something else takes it.
+  if (key === "escape" && event.id === "host-search") {
+    releaseFocus("host-search");
+    return true;
   }
   const inTerminal = ui.active !== "home";
   const chord = event.ctrlKey && !event.altKey && (inTerminal ? event.shiftKey : true);

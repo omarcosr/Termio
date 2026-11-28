@@ -69,8 +69,20 @@ fn create_device(driver: D3D_DRIVER_TYPE) -> windows::core::Result<(ID3D11Device
     Ok((device.expect("D3D11CreateDevice succeeded"), context.expect("D3D11CreateDevice succeeded")))
 }
 
-impl DxgiPresenter {
-    pub fn new(handle: u64, width: u32, height: u32) -> Result<Self, PresentError> {
+/// A surface's panel, claimed (referenced) on the UI thread while its handle is known to be live.
+/// The device and swap chain, which take tens of milliseconds, are made by `open` on the render
+/// thread.
+pub struct Panel {
+    panel: ISwapChainPanelNative,
+    width: u32,
+    height: u32,
+}
+
+// SAFETY: the panel is free-threaded (see `DxgiPresenter`).
+unsafe impl Send for Panel {}
+
+impl Panel {
+    pub fn claim(handle: u64, width: u32, height: u32) -> Result<Self, PresentError> {
         if handle == 0 {
             return Err(PresentError::Backend("null swap chain panel".into()));
         }
@@ -79,6 +91,11 @@ impl DxgiPresenter {
         let panel = unsafe { ISwapChainPanelNative::from_raw_borrowed(&raw) }
             .ok_or_else(|| PresentError::Backend("null swap chain panel".into()))?
             .clone();
+        Ok(Self { panel, width, height })
+    }
+
+    pub fn open(self) -> Result<DxgiPresenter, PresentError> {
+        let Self { panel, width, height } = self;
         let (device, context) = create_device(D3D_DRIVER_TYPE_HARDWARE)
             .or_else(|_| create_device(D3D_DRIVER_TYPE_WARP))
             .map_err(|error| backend("D3D11CreateDevice", error))?;
@@ -102,7 +119,7 @@ impl DxgiPresenter {
         // SAFETY: the device and descriptor are valid.
         let chain = unsafe { factory.CreateSwapChainForComposition(&device, &desc, None) }
             .map_err(|error| backend("CreateSwapChainForComposition", error))?;
-        Ok(Self { panel, context, chain, width, height, previous: None, full_frames: BUFFERS, shown: false })
+        Ok(DxgiPresenter { panel, context, chain, width, height, previous: None, full_frames: BUFFERS, shown: false })
     }
 }
 

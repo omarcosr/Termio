@@ -6,3 +6,4 @@ dist/
 /.bun-cache
 # Update signing key (tarve keygen): keep it secret and backed up, never commit it.
 *.key
+/.mixdog

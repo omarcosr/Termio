@@ -152,6 +152,7 @@ export const pt = {
   "Creating synced vault…": "Criando cofre sincronizado…",
   "Downloading vault…": "Baixando cofre…",
   "Finding vaults…": "Procurando cofres…",
+  "Reading {from}…": "Lendo {from}…",
   "Create your vault": "Crie seu cofre",
   "Join a synced vault": "Entrar em um cofre sincronizado",
   "Hosts, keys and passwords live in one file encrypted with this password. It never leaves this device unencrypted, and it cannot be recovered.": "Hosts, chaves e senhas ficam em um único arquivo criptografado com esta senha. Ele nunca sai deste dispositivo sem criptografia, e a senha não pode ser recuperada.",

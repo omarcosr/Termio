@@ -11,7 +11,7 @@ import {
   saveHost,
   ui,
   type HostData,
-  type VaultRecord, importScanned, refresh, scanImport, type ImportHost, type ImportScan, type ImportSource } from "../state/store";
+  type VaultRecord, fieldId, importScanned, refresh, scanImport, type ImportHost, type ImportScan, type ImportSource } from "../state/store";
 import { AgentCard } from "./AgentCard";
 import { AuditCard, AuditChip } from "./Audit";
 import { Glyph } from "../ui/icons";
@@ -145,7 +145,11 @@ async function scan(source: ImportSource): Promise<void> {
   importSource = source;
   importScan = undefined;
   ui.error = undefined;
-  importScan = scanImport(source);
+  refresh();
+  const scanned = await scanImport(source);
+  // Another source picked meanwhile owns the list.
+  if (importSource !== source) return;
+  importScan = scanned;
   importChosen = new Set(importScan?.hosts.filter(host => !host.exists).map(host => host.key) ?? []);
   refresh();
 }
@@ -172,6 +176,7 @@ function reach(host: ImportHost): string {
 
 function emptyText(): string {
   if (ui.error) return ui.error;
+  if (!importScan) return t("Reading {from}…", { from: sources().find(source => source.value === importSource)!.label });
   if (importSource === "filezilla") return importScan?.skipped ? t("FileZilla has {count} sites, none of them SFTP: only SFTP sites are SSH servers.", { count: importScan.skipped }) : t("FileZilla's Site Manager has no sites.");
   if (importSource === "termius") return importScan?.skipped ? t("Termius has {count} entries that could not be read: it may have changed how it stores them.", { count: importScan.skipped }) : t("Termius has no saved hosts: log in to Termius once on this computer.");
   return t("No named hosts in ~/.ssh/config: a Host line with * or ? describes a pattern, not a server.");
@@ -199,7 +204,7 @@ function ImportHosts() {
       footer={
         <Row gap={8} justify="end">
           <Action label={t("Cancel")} onClick={() => { importOpen = false; refresh(); }} />
-          <Action tone="primary" icon="download" label={label} disabled={chosen.length === 0} onClick={() => { importOpen = false; importScanned(chosen.map(host => host.key), importKeys, from); }} />
+          <Action tone="primary" icon="download" label={label} disabled={chosen.length === 0} onClick={() => { importOpen = false; void importScanned(chosen.map(host => host.key), importKeys, from); }} />
         </Row>
       }
     >
@@ -439,7 +444,7 @@ function sections(visible: VaultRecord<HostData>[]): [string, VaultRecord<HostDa
 function HostFilter() {
   return (
     <Row flex={1} style={{ maxWidth: compact() ? undefined : 480, minWidth: 0, overflow: "hidden", position: "relative" }} align="center">
-      <TextField id="host-search" value={ui.search} placeholder={t("Filter")} onChange={value => { ui.search = value; }} style={{ flex: 1, minWidth: 0, padding: { left: 32, right: 10 } }} />
+      <TextField id={fieldId("host-search")} value={ui.search} placeholder={t("Filter")} onChange={value => { ui.search = value; }} style={{ flex: 1, minWidth: 0, padding: { left: 32, right: 10 } }} />
       <Row style={{ position: "absolute", left: 10, pointerEvents: "none" }}>
         <Glyph name="search" size={14} color={color.faint} />
       </Row>

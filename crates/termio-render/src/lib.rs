@@ -12,5 +12,5 @@ mod raster;
 mod dwrite;
 
 pub use canvas::{Canvas, Rect, Rgb};
-pub use presenter::{PresentError, Presenter, SurfaceKind, open_presenter};
+pub use presenter::{Opener, PresentError, Presenter, SurfaceKind, open_presenter};
 pub use raster::{FontMetrics, Fonts, Glyph, GlyphStyle};

@@ -46,11 +46,22 @@ impl SurfaceKind {
     }
 }
 
-pub fn open_presenter(kind: SurfaceKind, handle: u64, width: u32, height: u32) -> Result<Box<dyn Presenter>, PresentError> {
+/// Makes the presenter: called on the render thread, where its slow setup does not stall the UI.
+pub type Opener = Box<dyn FnOnce() -> Result<Box<dyn Presenter>, PresentError> + Send>;
+
+/// Claims the surface `handle` names, on the caller's thread while the handle is live; the
+/// returned opener does the rest.
+pub fn open_presenter(kind: SurfaceKind, handle: u64, width: u32, height: u32) -> Result<Opener, PresentError> {
     match kind {
-        SurfaceKind::Frames => Ok(Box::new(crate::frames::FramesPresenter::new(handle)?)),
+        SurfaceKind::Frames => {
+            let presenter = crate::frames::FramesPresenter::new(handle)?;
+            Ok(Box::new(move || Ok(Box::new(presenter) as Box<dyn Presenter>)))
+        }
         #[cfg(windows)]
-        SurfaceKind::SwapChainPanel => Ok(Box::new(crate::dxgi::DxgiPresenter::new(handle, width, height)?)),
+        SurfaceKind::SwapChainPanel => {
+            let panel = crate::dxgi::Panel::claim(handle, width, height)?;
+            Ok(Box::new(move || Ok(Box::new(panel.open()?) as Box<dyn Presenter>)))
+        }
         #[cfg(not(windows))]
         SurfaceKind::SwapChainPanel => {
             let _ = (width, height);

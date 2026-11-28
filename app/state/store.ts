@@ -219,7 +219,32 @@ export const dialogs = {
   folder: async (_title: string): Promise<string | undefined> => undefined,
   /** Moves the keyboard focus to a node by id (on Android a text field brings up the soft keyboard). */
   focus: (_id: string): void => {},
+  /** Resolves once native has drawn the queued update (these nodes laid out). */
+  settle: async (_ids: string[]): Promise<unknown> => undefined,
 };
+
+/** Text fields letting go of the keyboard focus; see `releaseFocus`. */
+const releasing = new Set<string>();
+
+/** The id a text field renders with: `id`, or a stand-in during the frame that drops its focus. */
+export function fieldId(id: string): string {
+  return releasing.has(id) ? `${id}-released` : id;
+}
+
+/**
+ * Takes the keyboard focus away from a text field. Tarve has no blur, and a click on a node that
+ * is not focusable (a terminal, empty space) leaves the focus where it was; a field drawn under
+ * another id for one frame comes back without it.
+ */
+export function releaseFocus(id: string): void {
+  if (releasing.has(id)) return;
+  releasing.add(id);
+  render();
+  void dialogs.settle([fieldId(id)]).then(() => {
+    releasing.delete(id);
+    render();
+  });
+}
 
 let render: () => void = () => {};
 export function setRenderer(next: () => void): void {
@@ -374,6 +399,19 @@ function attempt<T>(action: () => T): T | undefined {
   }
 }
 
+/** As `attempt`, with the request run off the UI thread (saves, bucket round trips). */
+async function attemptAsync<T = Record<string, unknown>>(request: { op: string } & Record<string, unknown>): Promise<T | undefined> {
+  ui.error = undefined;
+  try {
+    return await core().callAsync<T>(request);
+  } catch (error) {
+    ui.error = message(error);
+    return undefined;
+  } finally {
+    render();
+  }
+}
+
 // --- Vault ---------------------------------------------------------------------------------
 
 export function loadStatus(): void {
@@ -419,7 +457,7 @@ export function joinVault(password: string, r2: SyncForm): void {
 /** A first vault that lives in an empty bucket from the start: created here, then synced up. */
 export function createSyncedVault(password: string, confirm: string, r2: SyncForm): void {
   createVault(password, confirm);
-  if (ui.phase === "ready") configureSync(r2);
+  if (ui.phase === "ready") void configureSync(r2);
 }
 
 /** The vault names in a bucket; undefined when the listing failed (reason in ui.error). */
@@ -486,18 +524,19 @@ export function saveHost(): void {
   if (!data.name) data.name = data.address;
   // An empty password field means "keep the stored one".
   if (!data.password) delete data.password;
-  const saved = attempt(() => core().call<VaultRecord<HostData>>({ op: "records.put", kind: "host", id: editing.id, data }));
-  if (saved) {
-    ui.editing = undefined;
+  void attemptAsync<VaultRecord<HostData>>({ op: "records.put", kind: "host", id: editing.id, data }).then(saved => {
+    if (!saved) return;
+    if (ui.editing === editing) ui.editing = undefined;
     reload();
-  }
+  });
 }
 
 export function removeHost(id: string): void {
-  if (attempt(() => core().call({ op: "records.remove", id })) !== undefined) {
+  void attemptAsync({ op: "records.remove", id }).then(removed => {
+    if (removed === undefined) return;
     if (ui.editing?.id === id) ui.editing = undefined;
     reload();
-  }
+  });
 }
 
 /** A server `~/.ssh/config` names, as the core parsed it. */
@@ -538,21 +577,21 @@ export function scanSshConfig(): SshConfigHost[] | undefined {
 }
 
 /** Reads another program's hosts: `~/.ssh/config`, FileZilla's Site Manager or Termius' own data. */
-export function scanImport(source: ImportSource): ImportScan | undefined {
-  return attempt(() => core().call<ImportScan>({ op: "import.scan", source }));
+export function scanImport(source: ImportSource): Promise<ImportScan | undefined> {
+  return attemptAsync<ImportScan>({ op: "import.scan", source });
 }
 
 /** Saves the chosen hosts, with their keys when asked, under the "Imported" group. */
-export function importSshHosts(hosts: SshConfigHost[], importKeys: boolean): void {
-  const imported = attempt(() => core().call<{ imported: number }>({ op: "import.apply", hosts, importKeys }));
+export async function importSshHosts(hosts: SshConfigHost[], importKeys: boolean): Promise<void> {
+  const imported = await attemptAsync<{ imported: number }>({ op: "import.apply", hosts, importKeys });
   if (!imported) return;
   reload();
   toast(plural(imported.imported, "Imported {count} host from {from}", "Imported {count} hosts from {from}", { from: "~/.ssh/config" }));
 }
 
 /** Saves hosts of the last scan by key, with their passwords, in their own groups (or "Imported"). */
-export function importScanned(keys: string[], importKeys: boolean, from: string): void {
-  const imported = attempt(() => core().call<{ imported: number }>({ op: "import.apply", keys, importKeys }));
+export async function importScanned(keys: string[], importKeys: boolean, from: string): Promise<void> {
+  const imported = await attemptAsync<{ imported: number }>({ op: "import.apply", keys, importKeys });
   if (!imported) return;
   reload();
   toast(plural(imported.imported, "Imported {count} host from {from}", "Imported {count} hosts from {from}", { from }));
@@ -588,7 +627,7 @@ function newSession(host: VaultRecord<HostData> | undefined): number | undefined
   ui.sessions[opened.id] = { session: opened.id, title: host?.data.name ?? "Local", host: host?.id, status: host ? "connecting" : "connected", forwards: [] };
   if (host) {
     const stamped = { ...host.data, lastConnected: Date.now() };
-    try { core().call({ op: "records.put", kind: "host", id: host.id, data: stamped }); } catch { /* the stamp is cosmetic */ }
+    core().callAsync({ op: "records.put", kind: "host", id: host.id, data: stamped }).catch(() => { /* the stamp is cosmetic */ });
     ui.hosts = ui.hosts.map(record => record.id === host.id ? { ...record, data: stamped } : record);
   }
   return opened.id;
@@ -645,6 +684,8 @@ export function focusPane(session: number): void {
 }
 
 function endSession(session: number): void {
+  // A search bar outliving its pane would keep taking every key typed anywhere.
+  if (ui.termSearch?.session === session) closeTermSearch();
   try { core().call({ op: "session.close", id: session }); } catch { /* already gone */ }
   delete ui.sessions[session];
   ui.prompts = ui.prompts.filter(prompt => prompt.session !== session);
@@ -812,6 +853,9 @@ export function reconnect(session: number): void {
 }
 
 export function activate(target: "home" | number): void {
+  // The search bar belongs to a pane: another tab on screen closes it.
+  const search = ui.termSearch;
+  if (search && !ui.tabs.find(tab => tab.id === target)?.panes.includes(search.session)) closeTermSearch();
   ui.active = target;
   render();
 }
@@ -880,10 +924,11 @@ export function saveSnippet(): void {
     return render();
   }
   const data = { name: editing.data.name.trim() || editing.data.command.trim().split("\n")[0]!.slice(0, 40), command: editing.data.command };
-  if (attempt(() => core().call({ op: "records.put", kind: "snippet", id: editing.id, data })) !== undefined) {
-    ui.editingSnippet = undefined;
+  void attemptAsync({ op: "records.put", kind: "snippet", id: editing.id, data }).then(saved => {
+    if (saved === undefined) return;
+    if (ui.editingSnippet === editing) ui.editingSnippet = undefined;
     reload();
-  }
+  });
 }
 
 // --- Files (SFTP) --------------------------------------------------------------------------
@@ -1130,7 +1175,7 @@ let transfersSave: ReturnType<typeof setTimeout> | undefined;
 export function saveTransferSettings(change: Partial<TransferSettings>, later = false): void {
   ui.transferSettings = { ...ui.transferSettings, ...change };
   clearTimeout(transfersSave);
-  const save = () => { attempt(() => core().call({ op: "records.put", kind: "settings", id: "transfers", data: ui.transferSettings })); };
+  const save = () => { void attemptAsync({ op: "records.put", kind: "settings", id: "transfers", data: ui.transferSettings }); };
   if (later) transfersSave = setTimeout(save, 600);
   else save();
 }
@@ -1313,7 +1358,7 @@ export function importKey(name: string, privateKey: string, passphrase: string):
 }
 
 export function removeRecord(id: string): void {
-  if (attempt(() => core().call({ op: "records.remove", id })) !== undefined) reload();
+  void attemptAsync({ op: "records.remove", id }).then(removed => { if (removed !== undefined) reload(); });
 }
 
 // --- Sync ----------------------------------------------------------------------------------
@@ -1335,10 +1380,10 @@ export interface SyncForm {
 }
 
 /** Connects a bucket and syncs with it; false when that failed (reason in ui.error). */
-export function configureSync(form: SyncForm): boolean {
+export async function configureSync(form: SyncForm): Promise<boolean> {
   ui.busy = true;
   render();
-  const result = attempt(() => core().call<{ pulled: number; pushed: number }>({ op: "sync.configure", ...form }));
+  const result = await attemptAsync<{ pulled: number; pushed: number }>({ op: "sync.configure", ...form });
   ui.busy = false;
   if (result) {
     ui.sync = { configured: true, state: "done", message: undefined, at: Date.now() };
@@ -1358,11 +1403,12 @@ export function providerName(provider: SyncProvider = "r2"): string {
 
 /** Stops syncing with one provider's bucket (every device follows); the bucket keeps its copy. */
 export function disableSync(provider: SyncProvider): void {
-  if (attempt(() => core().call({ op: "sync.disable", provider })) !== undefined) {
+  void attemptAsync({ op: "sync.disable", provider }).then(disabled => {
+    if (disabled === undefined) return;
     reload();
     ui.sync = Object.keys(ui.syncTargets).length ? ui.sync : { configured: false, state: "idle", message: undefined, at: 0 };
     toast(t("{provider} is off", { provider: providerName(provider) }));
-  }
+  });
 }
 
 // --- Core events ---------------------------------------------------------------------------
@@ -1521,7 +1567,8 @@ const DEFAULT_APPEARANCE: Appearance = { fontFamily: "Cascadia Mono", fontSize: 
 function applyAppearance(): void {
   setPalette(ui.appearance.theme);
   setLanguage(ui.appearance.language);
-  attempt(() => core().call({ op: "terminal.appearance", ...ui.appearance }));
+  // The core waits for the render threads to let go of the fonts: not on the UI thread.
+  void attemptAsync({ op: "terminal.appearance", ...ui.appearance });
 }
 
 /** Reads the appearance saved in the vault and applies it to the terminals. */
@@ -1541,8 +1588,7 @@ export function previewAppearance(change: Partial<Appearance>): void {
 export function saveAppearance(change: Partial<Appearance>): void {
   ui.appearance = { ...ui.appearance, ...change };
   applyAppearance();
-  attempt(() => core().call({ op: "records.put", kind: "settings", id: "appearance", data: ui.appearance }));
-  render();
+  void attemptAsync({ op: "records.put", kind: "settings", id: "appearance", data: ui.appearance });
 }
 
 /** Uploads the termio-agent binary to a host so its sessions resume over QUIC. */
@@ -1637,7 +1683,7 @@ function loadAudit(list: <T>(kind: string) => VaultRecord<T>[]): void {
 
 export function saveAuditSettings(change: Partial<AuditSettings>): void {
   ui.auditSettings = { ...ui.auditSettings, ...change };
-  attempt(() => core().call({ op: "records.put", kind: "settings", id: "audit", data: ui.auditSettings }));
+  void attemptAsync({ op: "records.put", kind: "settings", id: "audit", data: ui.auditSettings });
 }
 
 /** Opens a host's last report (or the offer to run the first one). */

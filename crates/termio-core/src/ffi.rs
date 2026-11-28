@@ -11,12 +11,12 @@ use crate::surface::Message;
 use crate::terminal::TerminalSession;
 use serde_json::{Value, json};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock, mpsc};
 use termio_render::{SurfaceKind, open_presenter};
 use termio_transport::local::{LocalOptions, LocalPty};
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 const UNKNOWN_SESSION: i32 = -1;
 const INVALID: i32 = -2;
@@ -61,7 +61,38 @@ fn respond(response: &Value, out: *mut u8, capacity: u32) -> i32 {
     body.len() as i32
 }
 
+/// Requests that run off the UI thread, one at a time in the order they came, so a save queued
+/// after another lands after it.
+static QUEUE: OnceLock<mpsc::Sender<(u64, Value)>> = OnceLock::new();
+
+fn enqueue(id: u64, request: Value) {
+    let queue = QUEUE.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<(u64, Value)>();
+        std::thread::spawn(move || {
+            for (id, request) in receiver {
+                let event = match catch_unwind(AssertUnwindSafe(|| call(&request))) {
+                    Ok(Ok(value)) => json!({ "type": "call.result", "request": id, "ok": true, "value": value }),
+                    Ok(Err(error)) => json!({ "type": "call.result", "request": id, "ok": false, "error": error }),
+                    Err(_) => json!({ "type": "call.result", "request": id, "ok": false, "error": "the core panicked" }),
+                };
+                events::emit(event);
+            }
+        });
+        sender
+    });
+    let _ = queue.send((id, request));
+}
+
 fn call(request: &Value) -> Result<Value, String> {
+    // `{"op": …, "async": <id>}` answers at once; the outcome arrives as `call.result` with that id.
+    if let Some(id) = request["async"].as_u64() {
+        let mut request = request.clone();
+        if let Some(fields) = request.as_object_mut() {
+            fields.remove("async");
+        }
+        enqueue(id, request);
+        return Ok(json!({}));
+    }
     let operation = request["op"].as_str().ok_or("missing op")?;
     match operation {
         "session.open" => {
@@ -115,6 +146,11 @@ pub extern "C" fn termio_init(emit: Option<events::EmitFn>) -> i32 {
     guard(|| match emit {
         Some(emit) => {
             events::init(emit);
+            // Loading the system fonts reads every installed font file: done now, off the UI
+            // thread, it is over before the first terminal or appearance call needs them.
+            std::thread::spawn(|| {
+                crate::surface::fonts();
+            });
             0
         }
         None => INVALID,
@@ -176,8 +212,8 @@ pub extern "C" fn termio_surface_attach(session: u32, handle: u64, kind: u32, wi
         let Some(kind) = SurfaceKind::from_code(kind) else {
             return INVALID;
         };
-        let presenter = match open_presenter(kind, handle, width, height) {
-            Ok(presenter) => presenter,
+        let open = match open_presenter(kind, handle, width, height) {
+            Ok(open) => open,
             Err(error) => {
                 events::emit(json!({ "type": "surface.error", "session": session, "message": error.to_string() }));
                 return FAILED;
@@ -185,7 +221,7 @@ pub extern "C" fn termio_surface_attach(session: u32, handle: u64, kind: u32, wi
         };
         registry()
             .with(session, |entry| {
-                let _ = entry.surface.tx.send(Message::Attach { presenter, width, height, scale });
+                let _ = entry.surface.tx.send(Message::Attach { open, width, height, scale });
                 0
             })
             .unwrap_or(UNKNOWN_SESSION)

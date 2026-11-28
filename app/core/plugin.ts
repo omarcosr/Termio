@@ -6,7 +6,7 @@ import { existsSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { dispatchCoreEvent, type CoreEvent } from "./events";
 
-const ABI_VERSION = 2;
+const ABI_VERSION = 3;
 
 /** C ABI of crates/termio-core/src/ffi.rs. */
 const SYMBOLS = {
@@ -53,6 +53,11 @@ export const SURFACE_KIND = { TarveFrames: 0, ISwapChainPanelNative: 1 } as cons
 export interface Core {
   /** Runs a control request; throws with the core's message when it fails. */
   call<T = Record<string, unknown>>(request: { op: string } & Record<string, unknown>): T;
+  /**
+   * Runs a control request on the core's worker thread, after the ones sent before it: for
+   * saves and bucket round trips, which would otherwise stall the UI. Rejects as `call` throws.
+   */
+  callAsync<T = Record<string, unknown>>(request: { op: string } & Record<string, unknown>): Promise<T>;
   attach(session: number, handle: bigint, kind: number, width: number, height: number, scale: number): void;
   resize(session: number, width: number, height: number, scale: number): void;
   detach(session: number): void;
@@ -108,8 +113,19 @@ export const termioCore = definePlugin({
     const abi = native.termio_abi_version();
     if (abi !== ABI_VERSION) throw new Error(`termio core ABI ${abi}, expected ${ABI_VERSION} (${library.path})`);
 
+    // Requests sent with callAsync, by id, until their `call.result` arrives.
+    const waiting = new Map<number, { op: string; resolve: (value: never) => void; reject: (error: Error) => void }>();
+    let nextCall = 1;
     // Core events arrive on Tarve's plugin channel, one JSON document each, from any core thread.
-    const off = ctx.events("termio.events").on(bytes => dispatchCoreEvent(JSON.parse(decoder.decode(bytes)) as CoreEvent));
+    const off = ctx.events("termio.events").on(bytes => {
+      const event = JSON.parse(decoder.decode(bytes)) as CoreEvent;
+      if (event.type !== "call.result") return dispatchCoreEvent(event);
+      const call = waiting.get(Number(event.request));
+      waiting.delete(Number(event.request));
+      if (!call) return;
+      if (event.ok) call.resolve(event.value as never);
+      else call.reject(new Error(`${call.op}: ${String(event.error ?? "failed")}`));
+    });
     // Events emitted before the app starts wait in Tarve and arrive once it is up.
     const started = native.termio_init(ctx.emitAddress());
     if (started !== 0) throw new Error(`termio core failed to start (${started})`);
@@ -136,6 +152,18 @@ export const termioCore = definePlugin({
         const result = JSON.parse(decoder.decode(response.subarray(0, written))) as { ok: boolean; error?: string };
         if (!result.ok) throw new Error(`${request.op}: ${result.error ?? "failed"}`);
         return result as T;
+      },
+      callAsync<T>(request: { op: string } & Record<string, unknown>): Promise<T> {
+        const id = nextCall++;
+        return new Promise<T>((resolve, reject) => {
+          waiting.set(id, { op: request.op, resolve: resolve as (value: never) => void, reject });
+          try {
+            client!.call({ ...request, async: id });
+          } catch (error) {
+            waiting.delete(id);
+            reject(error);
+          }
+        });
       },
       attach: (session, handle, kind, width, height, scale) => check(native.termio_surface_attach(session, bunFfi ? handle : Number(handle), kind, width, height, scale), "surface attach"),
       resize: (session, width, height, scale) => check(native.termio_surface_resize(session, width, height, scale), "surface resize"),

@@ -42,6 +42,21 @@ pub enum SyncError {
     Store(String),
     /// Kept losing the race for the object.
     Contended,
+    /// The vault was locked while the sync ran.
+    Locked,
+}
+
+/// How a sync reaches the vault. The bucket round trips run between the steps, never inside one,
+/// so a vault shared behind a lock is held only for each step: edits wait milliseconds, not the
+/// network.
+pub trait Access {
+    fn with(&mut self, step: &mut dyn FnMut(&mut Vault) -> Result<(), SyncError>) -> Result<(), SyncError>;
+}
+
+impl Access for Vault {
+    fn with(&mut self, step: &mut dyn FnMut(&mut Vault) -> Result<(), SyncError>) -> Result<(), SyncError> {
+        step(self)
+    }
 }
 
 impl fmt::Display for SyncError {
@@ -52,6 +67,7 @@ impl fmt::Display for SyncError {
             SyncError::Vault(error) => write!(f, "{error}"),
             SyncError::Store(error) => write!(f, "storage: {error}"),
             SyncError::Contended => f.write_str("other devices kept changing the vault; try again"),
+            SyncError::Locked => f.write_str("the vault is locked"),
         }
     }
 }
@@ -153,43 +169,52 @@ pub fn fetch_envelope(store: &dyn Store) -> Result<KeyEnvelope, SyncError> {
 }
 
 /// Publishes this vault's envelope after a password change, so other devices take it.
-pub fn publish_envelope(vault: &mut Vault, store: &dyn Store) -> Result<(), SyncError> {
+pub fn publish_envelope(vault: &mut dyn Access, store: &dyn Store) -> Result<(), SyncError> {
     sync_with(vault, store, true).map(|_| ())
 }
 
 /// Two-way sync: takes newer records from the bucket, uploads newer local ones, and saves the
-/// vault. Safe to run from several devices at once.
-pub fn sync(vault: &mut Vault, store: &dyn Store) -> Result<Report, SyncError> {
+/// vault. Safe to run from several devices at once. A record changed here while the upload is
+/// in flight is not in it: it is newer than the bucket's copy, so the next sync sends it.
+pub fn sync(vault: &mut dyn Access, store: &dyn Store) -> Result<Report, SyncError> {
     sync_with(vault, store, false)
 }
 
-fn sync_with(vault: &mut Vault, store: &dyn Store, rewrite: bool) -> Result<Report, SyncError> {
+fn sync_with(vault: &mut dyn Access, store: &dyn Store, rewrite: bool) -> Result<Report, SyncError> {
     for _ in 0..RETRIES {
+        let remote = read_remote(store)?;
         let mut report = Report::default();
-        let (condition, outgoing) = match read_remote(store)? {
-            None => (Condition::Absent, vault.all().count()),
-            Some((remote, etag)) => {
-                let theirs = remote_records(vault, &remote)?;
-                // Pull what is newer there.
-                for record in &theirs {
-                    if !vault.all().any(|mine| mine.id == record.id && mine.stamp >= record.stamp) {
-                        vault.merge(record.clone());
-                        report.pulled += 1;
+        let mut upload = None;
+        vault.with(&mut |vault| {
+            report = Report::default();
+            let (condition, outgoing) = match &remote {
+                None => (Condition::Absent, vault.all().count()),
+                Some((remote, etag)) => {
+                    let theirs = remote_records(vault, remote)?;
+                    // Pull what is newer there.
+                    for record in &theirs {
+                        if !vault.all().any(|mine| mine.id == record.id && mine.stamp >= record.stamp) {
+                            vault.merge(record.clone());
+                            report.pulled += 1;
+                        }
                     }
+                    // Push what is newer here.
+                    let outgoing = vault.all().filter(|mine| !theirs.iter().any(|record| record.id == mine.id && record.stamp >= mine.stamp)).count();
+                    (Condition::Matches(etag.clone()), outgoing)
                 }
-                // Push what is newer here.
-                let outgoing = vault.all().filter(|mine| !theirs.iter().any(|record| record.id == mine.id && record.stamp >= mine.stamp)).count();
-                (Condition::Matches(etag), outgoing)
+            };
+            upload = None;
+            if outgoing == 0 && !rewrite && condition != Condition::Absent {
+                return Ok(vault.save()?);
             }
-        };
-        if outgoing == 0 && !rewrite && condition != Condition::Absent {
-            vault.save()?;
-            return Ok(report);
-        }
-        match store.put(&store.vault_key(), &encode(vault), condition) {
+            upload = Some((condition, outgoing, encode(vault)));
+            Ok(())
+        })?;
+        let Some((condition, outgoing, body)) = upload else { return Ok(report) };
+        match store.put(&store.vault_key(), &body, condition) {
             Ok(_) => {
                 report.pushed = outgoing;
-                vault.save()?;
+                vault.with(&mut |vault| Ok(vault.save()?))?;
                 return Ok(report);
             }
             // Another device wrote first: merge its copy and try again.
@@ -203,12 +228,12 @@ fn sync_with(vault: &mut Vault, store: &dyn Store, rewrite: bool) -> Result<Repo
 /// Syncs with several buckets, so each one holds the whole vault (a backup of the others). Records
 /// taken from one bucket reach the buckets synced before it on a second pass. A failing bucket does
 /// not stop the others: the result per bucket comes back in order, with the total.
-pub fn sync_all(vault: &mut Vault, stores: &[&dyn Store]) -> (Report, Vec<Result<Report, SyncError>>) {
-    let mut results: Vec<Result<Report, SyncError>> = stores.iter().map(|store| sync(vault, *store)).collect();
+pub fn sync_all(vault: &mut dyn Access, stores: &[&dyn Store]) -> (Report, Vec<Result<Report, SyncError>>) {
+    let mut results: Vec<Result<Report, SyncError>> = stores.iter().map(|store| sync(&mut *vault, *store)).collect();
     // Only a record pulled after the first bucket can be missing from an earlier one.
     if results.iter().skip(1).flatten().any(|report| report.pulled > 0) {
         for (index, store) in stores.iter().enumerate() {
-            if let (Ok(first), Ok(again)) = (&results[index], sync(vault, *store)) {
+            if let (Ok(first), Ok(again)) = (&results[index], sync(&mut *vault, *store)) {
                 results[index] = Ok(Report { pulled: first.pulled + again.pulled, pushed: first.pushed + again.pushed });
             }
         }
@@ -432,6 +457,50 @@ mod tests {
         assert!(results[1].is_ok());
         assert_eq!(total.pushed, 1);
         assert!(bucket.raw(VAULT).is_some());
+    }
+
+    /// A vault shared behind a lock, as the app keeps it.
+    struct Shared<'a>(&'a Mutex<Vault>);
+
+    impl Access for Shared<'_> {
+        fn with(&mut self, step: &mut dyn FnMut(&mut Vault) -> Result<(), SyncError>) -> Result<(), SyncError> {
+            step(&mut self.0.lock().unwrap())
+        }
+    }
+
+    /// A store whose upload is slow enough for the UI to edit the vault meanwhile.
+    struct EditedDuringUpload<'a> {
+        bucket: &'a MemoryStore,
+        vault: &'a Mutex<Vault>,
+    }
+
+    impl Store for EditedDuringUpload<'_> {
+        fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, StoreError> {
+            self.bucket.get(key)
+        }
+        fn put(&self, key: &str, body: &[u8], condition: Condition) -> Result<String, StoreError> {
+            let mut vault = self.vault.try_lock().expect("the vault is free during the upload");
+            vault.put("host", None, json!({ "name": "midway" })).unwrap();
+            drop(vault);
+            self.bucket.put(key, body, condition)
+        }
+        fn list_vaults(&self) -> Result<Vec<String>, StoreError> {
+            self.bucket.list_vaults()
+        }
+    }
+
+    #[test]
+    fn the_vault_stays_free_during_the_upload_and_an_edit_made_then_goes_next() {
+        let dir = Dir::new("shared");
+        let bucket = MemoryStore::default();
+        let (mut a, mut b) = pair(&dir, &bucket);
+        a.put("host", None, json!({ "name": "before" })).unwrap();
+        let shared = Mutex::new(a);
+        let store = EditedDuringUpload { bucket: &bucket, vault: &shared };
+        assert_eq!(sync(&mut Shared(&shared), &store).unwrap().pushed, 1);
+        assert_eq!(sync(&mut Shared(&shared), &bucket).unwrap().pushed, 1, "the edit made during the upload goes next");
+        sync(&mut b, &bucket).unwrap();
+        assert_eq!(names(&b), ["before", "midway"]);
     }
 
     /// A store where another device writes the vault between our read and our write, once.

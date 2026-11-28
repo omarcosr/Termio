@@ -139,6 +139,10 @@ impl Fonts {
 
     /// Switches the terminal family; cached glyphs of the old one are dropped.
     pub fn set_family(&mut self, family: Option<&str>) {
+        // Every appearance change sends the family: an unchanged one keeps its glyphs.
+        if self.family.as_deref() == family {
+            return;
+        }
         self.family = family.map(str::to_owned);
         self.primary = [None; 4];
         self.resolved.clear();

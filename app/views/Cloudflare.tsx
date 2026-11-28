@@ -8,10 +8,11 @@ import { t } from "../i18n";
 /** The token flow: one Cloudflare token, then pick an account and a bucket. */
 export const cf = { bucket: "", mode: "cloudflare" as "cloudflare" | "manual", token: "", accessKey: "", secretKey: "", accounts: [] as { id: string; name: string }[], account: "", buckets: [] as string[], newBucket: "termio-vault", name: "termio", error: "" };
 
-function cfCall<T>(request: { op: string } & Record<string, unknown>): T | undefined {
+/** A Cloudflare API round trip, run off the UI thread. */
+async function cfCall<T>(request: { op: string } & Record<string, unknown>): Promise<T | undefined> {
   try {
     cf.error = "";
-    return core().call<T>(request);
+    return await core().callAsync<T>(request);
   } catch (error) {
     cf.error = error instanceof Error ? error.message : String(error);
     return undefined;
@@ -20,16 +21,20 @@ function cfCall<T>(request: { op: string } & Record<string, unknown>): T | undef
   }
 }
 
-function pickAccount(id: string): void {
+async function pickAccount(id: string): Promise<void> {
   cf.account = id;
-  cf.buckets = cfCall<{ buckets: string[] }>({ op: "cloudflare.buckets", token: cf.token, account: id })?.buckets ?? [];
+  const listed = await cfCall<{ buckets: string[] }>({ op: "cloudflare.buckets", token: cf.token, account: id });
+  // Another account picked meanwhile owns the list.
+  if (cf.account === id) cf.buckets = listed?.buckets ?? [];
+  refresh();
 }
 
-function connectToken(): void {
-  const result = cfCall<{ accessKey: string; secretKey: string; accounts: { id: string; name: string }[] }>({ op: "cloudflare.connect", token: cf.token });
+async function connectToken(): Promise<void> {
+  const result = await cfCall<{ accessKey: string; secretKey: string; accounts: { id: string; name: string }[] }>({ op: "cloudflare.connect", token: cf.token });
   if (!result) return;
   Object.assign(cf, { accessKey: result.accessKey, secretKey: result.secretKey, accounts: result.accounts, account: "", buckets: [] });
-  if (result.accounts.length === 1) pickAccount(result.accounts[0]!.id);
+  if (result.accounts.length === 1) await pickAccount(result.accounts[0]!.id);
+  refresh();
 }
 
 const NEW = "__new__";
@@ -40,15 +45,15 @@ function useBucket(bucket: string): void {
   pick({ account: cf.account, bucket, accessKey: cf.accessKey, secretKey: cf.secretKey, name: cf.name.trim() || "termio" });
 }
 
-function createBucket(): void {
+async function createBucket(): Promise<void> {
   const name = cf.newBucket.trim();
-  if (cfCall({ op: "cloudflare.createBucket", token: cf.token, account: cf.account, name }) !== undefined) useBucket(name);
+  if (await cfCall({ op: "cloudflare.createBucket", token: cf.token, account: cf.account, name }) !== undefined) useBucket(name);
 }
 
 export function CloudflareConnect(props: { onPick: (form: SyncForm) => void; selected?: string; allowCreate?: boolean; askName?: boolean }) {
   pick = props.onPick;
-  const openTokenPage = () => {
-    const url = cfCall<{ url: string }>({ op: "cloudflare.tokenUrl" })?.url;
+  const openTokenPage = async () => {
+    const url = (await cfCall<{ url: string }>({ op: "cloudflare.tokenUrl" }))?.url;
     if (url) openExternal(url);
   };
   return (
