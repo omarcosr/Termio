@@ -77,6 +77,9 @@ impl russh_sftp::server::Handler for SftpServer {
 
     async fn open(&mut self, id: u32, filename: String, flags: OpenFlags, _: FileAttributes) -> Result<SftpHandle, Self::Error> {
         let mut fs = self.files.lock().unwrap();
+        if flags.contains(OpenFlags::EXCLUDE) && (fs.files.contains_key(&filename) || fs.dirs.contains(&filename)) {
+            return Err(StatusCode::Failure);
+        }
         if flags.contains(OpenFlags::CREATE) {
             fs.files.insert(filename.clone(), Vec::new());
         } else if !fs.files.contains_key(&filename) {
@@ -140,6 +143,15 @@ impl russh_sftp::server::Handler for SftpServer {
 
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
         self.files.lock().unwrap().files.remove(&path).map(|_| ok(id)).ok_or(StatusCode::NoSuchFile)
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+        let mut fs = self.files.lock().unwrap();
+        let prefix = format!("{path}/");
+        if fs.files.keys().chain(fs.dirs.iter()).any(|inner| inner.starts_with(&prefix)) {
+            return Err(StatusCode::Failure);
+        }
+        if fs.dirs.remove(&path) { Ok(ok(id)) } else { Err(StatusCode::NoSuchFile) }
     }
 
     async fn setstat(&mut self, id: u32, path: String, attrs: FileAttributes) -> Result<Status, Self::Error> {
@@ -208,6 +220,26 @@ fn sftp_lists_uploads_downloads_and_renames() {
         assert!(sftp.list("/home/termio").await.unwrap().iter().all(|entry| entry.name != "renamed.bin"));
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sftp_makes_empty_files_and_deletes_folders_with_their_contents() {
+    let (port, _, _) = runtime().block_on(serve());
+    let verifier: Arc<dyn Verifier> = Arc::new(Answer { trust: true, asked: Mutex::new(Vec::new()) });
+    runtime().block_on(async {
+        let sftp = Sftp::connect(&target(port, "secret"), verifier).await.unwrap();
+        sftp.mkdir("/home/termio").await.unwrap();
+        sftp.mkdir("/home/termio/site").await.unwrap();
+        sftp.mkdir("/home/termio/site/css").await.unwrap();
+        sftp.create_new("/home/termio/site/index.html").await.unwrap();
+        sftp.create_new("/home/termio/site/css/main.css").await.unwrap();
+        assert!(sftp.create_new("/home/termio/site/index.html").await.is_err(), "an existing file is not replaced");
+        let listing = sftp.list("/home/termio/site").await.unwrap();
+        assert_eq!(listing.iter().map(|entry| (entry.name.as_str(), entry.size)).collect::<Vec<_>>(), [("css", 0), ("index.html", 0)]);
+        assert!(sftp.remove("/home/termio/site", true).await.is_err(), "a plain rmdir refuses a folder with files");
+        sftp.remove_all("/home/termio/site").await.unwrap();
+        assert!(sftp.list("/home/termio").await.unwrap().is_empty());
+    });
 }
 
 #[test]

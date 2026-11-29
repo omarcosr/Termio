@@ -25,7 +25,7 @@ import {
   ui, biometrics, closeTermSearch, openTermSearch, setTermQuery, stepTermSearch, reportFault } from "./state/store";
 import { color, font, isLight } from "./ui/tokens";
 import { handleBack, middleClickTab, Root } from "./views/Shell";
-import { cancelPath, closeFileMenu, pressPath } from "./views/Files";
+import { cancelPath, closeFileMenu, filesKey, pointerModifiers, pressPath } from "./views/Files";
 import { forwardPointer, imeKey, sessionOfIme, sessionOfNode, touchPointer } from "./views/TerminalPane";
 import { touch } from "./ui/kit";
 import { applyUpdate, checkUpdates, startUpdateChecks } from "./state/updates";
@@ -203,6 +203,10 @@ app.onEvent(event => {
       if (files && cancelPath(files)) return;
       if (event.id !== null) return;
     }
+    if (event.phase === "down" && filesKey(event)) {
+      app.update();
+      return;
+    }
     // The soft keyboard's hidden field: its text arrives through the field (onChange), the
     // keys that type nothing (Enter, Backspace, arrows) as key events.
     const ime = sessionOfIme(event.id);
@@ -219,6 +223,8 @@ app.onEvent(event => {
     if (session !== undefined && free && !ui.paletteOpen && ui.prompts.length === 0) core().key(session, event);
   } else if (event.type === "pointer") {
     if (middleClickTab(event)) return;
+    // Ctrl and Shift on a press pick several rows of the file list: its click event has no modifiers.
+    if (event.phase === "down") pointerModifiers(event);
     // A press on a Files path field shows the path it just selected in place of the crumbs.
     if ((event.phase === "down" || event.phase === "up") && event.id?.startsWith("files-path-")) {
       pressPath(event.id, event.phase);

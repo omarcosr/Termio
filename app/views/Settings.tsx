@@ -1,6 +1,6 @@
 import { Column, Modal, Pressable, Row, Scroll, Select, Text, viewport } from "@tarve/core";
 import { applyUpdate, canSelfUpdate, checkUpdates, openPage, releasePage, updates, updatesConfigured, version } from "../state/updates";
-import { AUDIT_CATEGORIES, auditCategoryOn, defaultDownloadFolder, dialogs, saveAppearance, saveAuditSettings, saveTransferSettings, setFingerprint, ui, type Appearance } from "../state/store";
+import { AUDIT_CATEGORIES, auditCategoryOn, concurrentTransfers, defaultDownloadFolder, dialogs, saveAppearance, saveAuditSettings, saveTransferSettings, setFingerprint, ui, type Appearance } from "../state/store";
 import { Glyph, type IconId } from "../ui/icons";
 import { Action, ANDROID, compact, dialogWidth, IconAction, mono, relativeTime, Segments, TextField, WINDOWS } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
@@ -196,6 +196,9 @@ function TransferSettingsPage() {
     <Column>
       <Setting label={t("When downloading")} hint={t("Ask where to save each file, or save it straight into the download folder.")}>
         <Segments value={settings.download} options={[{ value: "ask", label: t("Always ask") }, { value: "folder", label: t("Save to the folder") }] as const} onChange={download => saveTransferSettings({ download })} />
+      </Setting>
+      <Setting label={t("Simultaneous transfers")} hint={t("Transfers of one file browser that run at once; the rest wait in the queue.")}>
+        <Segments value={String(concurrentTransfers())} options={["1", "2", "3", "4", "5"].map(value => ({ value, label: value }))} onChange={value => saveTransferSettings({ concurrent: Number(value) })} />
       </Setting>
       <Setting label={t("Download folder")} hint={t("Empty: your Downloads folder. A file never overwrites another: a number is added to its name.")} stacked>
         <Row gap={8} align="center">

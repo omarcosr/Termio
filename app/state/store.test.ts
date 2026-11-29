@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { dropOnNewTab, dropOnPane, dropOnTab, editorLaunch, fileUri, freeName, freePath, joinPath, localName, parseQuickConnect, planUpload, shortTitle, startDrag, ui } from "./store";
-import { size } from "../views/Files";
+import { dropOnNewTab, dropOnPane, dropOnTab, editorLaunch, fileUri, freeName, freePath, joinPath, localName, movableEntries, parseQuickConnect, planUpload, shortTitle, startDrag, ui } from "./store";
+import { size, transferRate } from "../views/Files";
 
 describe("quick connect", () => {
   test("reads user, host and port", () => {
@@ -87,6 +87,24 @@ describe("remote paths", () => {
     expect(joinPath("/home/ops", "..")).toBe("/home");
     expect(joinPath("/home", "..")).toBe("/");
     expect(joinPath("/", "..")).toBe("/");
+  });
+
+  test("a drag never moves a folder into itself or below it, nor rows into the folder they are in", () => {
+    const entry = (name: string, directory = true) => ({ name, directory, size: 0, modified: 0 });
+    const names = (target: string) => movableEntries("/srv", [entry("site"), entry("logs"), entry("a.txt", false)], target).map(item => item.name);
+    expect(names("/srv/site")).toEqual(["logs", "a.txt"]);
+    expect(names("/srv/site/assets")).toEqual(["logs", "a.txt"]);
+    expect(names("/srv/sites")).toEqual(["site", "logs", "a.txt"]);
+    expect(names("/srv")).toEqual([]);
+    expect(names("/")).toEqual(["site", "logs", "a.txt"]);
+  });
+});
+
+describe("the transfer queue", () => {
+  test("a resumed upload's speed counts only the bytes this run sent", () => {
+    const args = { remote: "/srv/big.iso", local: "big.iso", offset: 900_000 };
+    expect(transferRate({ done: 1_000_000, started: 10_000, finished: 12_000, args }, 0)).toBe(50_000);
+    expect(transferRate({ done: 0, started: 5_000, args: { remote: "/a", local: "a" } }, 5_000)).toBe(0);
   });
 });
 

@@ -684,6 +684,11 @@ pub fn call(operation: &str, request: &Value) -> Option<Result<Value, String>> {
             let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs());
             Ok(json!({ "size": meta.len(), "modified": modified, "directory": meta.is_dir() }))
         }),
+        // A local folder's entries, to upload it with what is inside.
+        "file.list" => text(request, "path").and_then(|path| {
+            let entries = std::fs::read_dir(path).map_err(|error| error.to_string())?;
+            Ok(json!(entries.filter_map(Result::ok).map(|entry| json!({ "name": entry.file_name().to_string_lossy(), "directory": entry.file_type().is_ok_and(|kind| kind.is_dir()) })).collect::<Vec<_>>()))
+        }),
         _ => return None,
     })
 }
@@ -728,18 +733,29 @@ fn sftp_session(id: u64) -> Result<Arc<Sftp>, String> {
     SFTP.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).get(&id).cloned().ok_or_else(|| "that file browser is closed".to_owned())
 }
 
+/// The SFTP jobs still running, by request, so `sftp.cancel` can stop one.
+static JOBS: Mutex<Option<HashMap<u64, tokio::task::AbortHandle>>> = Mutex::new(None);
+
+fn jobs() -> MutexGuard<'static, Option<HashMap<u64, tokio::task::AbortHandle>>> {
+    JOBS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Runs an SFTP job off the UI thread; its outcome arrives as `sftp.result` with `request`.
 fn sftp_job<F>(request: u64, job: impl FnOnce() -> F + Send + 'static)
 where
     F: std::future::Future<Output = Result<Value, String>> + Send + 'static,
 {
-    runtime().spawn(async move {
+    // Held across the spawn: a job that ends at once still finds its handle there to remove.
+    let mut running = jobs();
+    let task = runtime().spawn(async move {
         let event = match job().await {
             Ok(value) => json!({ "type": "sftp.result", "request": request, "ok": true, "value": value }),
             Err(error) => json!({ "type": "sftp.result", "request": request, "ok": false, "error": error }),
         };
+        jobs().get_or_insert_with(HashMap::new).remove(&request);
         events::emit(event);
     });
+    running.get_or_insert_with(HashMap::new).insert(request, task.abort_handle());
 }
 
 /// The Linux agent binary that ships with the app: `TERMIO_AGENT_BINARY`, else `agent/` next to
@@ -920,7 +936,24 @@ fn sftp_call(operation: &str, request: &Value) -> Result<Value, String> {
         "sftp.remove" => {
             let (sftp, target) = (sftp_session(id)?, path("path")?);
             let directory = request["directory"].as_bool().unwrap_or(false);
-            sftp_job(job, move || async move { sftp.remove(&target, directory).await.map(|_| json!({})) });
+            let recursive = request["recursive"].as_bool().unwrap_or(false);
+            sftp_job(job, move || async move {
+                if directory && recursive { sftp.remove_all(&target).await } else { sftp.remove(&target, directory).await }.map(|_| json!({}))
+            });
+            Ok(json!({}))
+        }
+        "sftp.touch" => {
+            let (sftp, target) = (sftp_session(id)?, path("path")?);
+            sftp_job(job, move || async move { sftp.create_new(&target).await.map(|_| json!({})) });
+            Ok(json!({}))
+        }
+        // Stops a running job; its `sftp.result` then reports it cancelled.
+        "sftp.cancel" => {
+            let cancelled = request["target"].as_u64().ok_or("missing target")?;
+            if let Some(task) = jobs().get_or_insert_with(HashMap::new).remove(&cancelled) {
+                task.abort();
+                events::emit(json!({ "type": "sftp.result", "request": cancelled, "ok": false, "error": "cancelled" }));
+            }
             Ok(json!({}))
         }
         "sftp.rename" => {

@@ -264,8 +264,8 @@ try {
         { name: "checksums.txt", directory: false, size: 412, modified: 1_762_790_500 },
       ],
       transfers: [
-        { request: 1, name: "termio-0.4.2-windows-x64.zip", direction: "down", total: 21_004_288, done: 13_600_000, state: "running" },
-        { request: 2, name: "deploy.sh", direction: "up", total: 2_310, done: 2_310, state: "done" },
+        { id: 1, request: 1, name: "termio-0.4.2-windows-x64.zip", direction: "down", total: 21_004_288, done: 13_600_000, state: "running", args: { remote: "/home/runner/releases/termio-0.4.2-windows-x64.zip", local: "termio-0.4.2-windows-x64.zip" } },
+        { id: 2, name: "deploy.sh", direction: "up", total: 2_310, done: 2_310, state: "done", args: { remote: "/home/runner/releases/deploy.sh", local: "deploy.sh" } },
       ],
     },
   });

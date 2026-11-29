@@ -613,6 +613,35 @@ impl Sftp {
         if directory { self.session.remove_dir(path).await } else { self.session.remove_file(path).await }.map_err(|error| error.to_string())
     }
 
+    /// Deletes a folder and everything inside it, each folder once it is empty.
+    pub async fn remove_all(&self, path: &str) -> Result<(), String> {
+        let mut stack = vec![(path.to_owned(), false)];
+        while let Some((dir, emptied)) = stack.pop() {
+            if emptied {
+                self.session.remove_dir(&dir).await.map_err(|error| error.to_string())?;
+                continue;
+            }
+            stack.push((dir.clone(), true));
+            for entry in self.list(&dir).await? {
+                let child = format!("{}/{}", dir.trim_end_matches('/'), entry.name);
+                if entry.directory {
+                    stack.push((child, false));
+                } else {
+                    self.session.remove_file(&child).await.map_err(|error| error.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes an empty file; fails when something already has that name.
+    pub async fn create_new(&self, path: &str) -> Result<(), String> {
+        use russh_sftp::protocol::OpenFlags;
+        use tokio::io::AsyncWriteExt;
+        let mut file = self.session.open_with_flags(path, OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE).await.map_err(|error| error.to_string())?;
+        file.shutdown().await.map_err(|error| error.to_string())
+    }
+
     pub async fn rename(&self, from: &str, to: &str) -> Result<(), String> {
         self.session.rename(from, to).await.map_err(|error| error.to_string())
     }

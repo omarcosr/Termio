@@ -10,7 +10,7 @@ import { keepAlive, openExternal, secureStore, toast as showToast, type KeepAliv
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export interface VaultRecord<T = Record<string, unknown>> {
   id: string;
@@ -87,13 +87,20 @@ export interface RemoteEntry {
 }
 
 export interface Transfer {
-  request: number;
+  id: number;
+  /** The core request while it runs: progress and cancelling name it. */
+  request?: number;
   name: string;
   direction: "up" | "down";
   total?: number;
   done: number;
-  state: "running" | "done" | "error";
+  state: "queued" | "running" | "done" | "error" | "cancelled";
   message?: string;
+  /** Both ends, kept to run it again; `offset` resumes an upload. */
+  args: { remote: string; local: string; offset?: number };
+  /** When it started and ended (ms), for its speed and time. */
+  started?: number;
+  finished?: number;
   /** A file downloaded to edit: its local copy and where it came from, to send it back. */
   edit?: { local: string; remote: string };
 }
@@ -112,6 +119,10 @@ export interface FilesInfo {
   transfers: Transfer[];
   /** The transfers panel: shown or hidden by hand; unset follows whether there are any. */
   transfersOpen?: boolean;
+  /** Queued transfers wait; the running ones go on. */
+  paused?: boolean;
+  /** Names starting with a dot are left out of the list. */
+  hideHidden?: boolean;
 }
 
 /** A tab: terminal panes side by side (or stacked), or a file browser. */
@@ -913,8 +924,7 @@ export function saveSnippet(): void {
 let nextRequest = 1;
 const pending = new Map<number, (event: { ok: boolean; value?: unknown; error?: string }) => void>();
 
-function sftpRequest<T>(op: string, args: Record<string, unknown>): Promise<T> {
-  const request = nextRequest++;
+function sftpRequest<T>(op: string, args: Record<string, unknown>, request = nextRequest++): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     pending.set(request, event => event.ok ? resolve(event.value as T) : reject(new Error(event.error)));
     try {
@@ -957,37 +967,120 @@ export async function browse(files: FilesInfo, path: string): Promise<void> {
   }
 }
 
-/** Runs one transfer and lists it in the panel; true once the file arrived. */
-async function transfer(files: FilesInfo, direction: "up" | "down", name: string, args: Record<string, unknown>, total?: number, edit?: Transfer["edit"]): Promise<boolean> {
-  const request = nextRequest;
-  const entry: Transfer = { request, name, direction, total, done: 0, state: "running", edit };
+let nextTransfer = 1;
+/** Who waits for a queued transfer's outcome: true once the file arrived. */
+const waiters = new Map<number, (ok: boolean) => void>();
+
+/** Lists a transfer in the panel and queues it; resolves once it ends, true when the file arrived. */
+function enqueue(files: FilesInfo, direction: "up" | "down", name: string, args: Transfer["args"], total?: number, edit?: Transfer["edit"]): Promise<boolean> {
+  const entry: Transfer = { id: nextTransfer++, name, direction, total, done: 0, state: "queued", args, edit };
   files.transfers.unshift(entry);
   // A new transfer brings the panel back, so its progress is never hidden.
   files.transfersOpen = true;
+  const outcome = new Promise<boolean>(resolve => waiters.set(entry.id, resolve));
+  pump(files);
   render();
-  let ok = false;
+  return outcome;
+}
+
+/** How many transfers of one browser run at once (Settings). */
+export function concurrentTransfers(): number {
+  return Math.max(1, ui.transferSettings.concurrent ?? DEFAULT_CONCURRENT);
+}
+
+/** Starts queued transfers, oldest first, while fewer than the limit run and the queue is not paused. */
+function pump(files: FilesInfo): void {
+  if (files.paused) return;
+  let running = files.transfers.filter(item => item.state === "running").length;
+  // The panel lists the newest first.
+  for (const entry of [...files.transfers].reverse()) {
+    if (running >= concurrentTransfers()) break;
+    if (entry.state !== "queued") continue;
+    running++;
+    void run(files, entry);
+  }
+}
+
+async function run(files: FilesInfo, entry: Transfer): Promise<void> {
+  const request = nextRequest++;
+  Object.assign(entry, { request, state: "running", done: entry.args.offset ?? 0, message: undefined, started: Date.now(), finished: undefined });
+  render();
   try {
-    const result = await sftpRequest<{ bytes: number }>(direction === "up" ? "sftp.upload" : "sftp.download", { id: files.id, ...args });
+    const result = await sftpRequest<{ bytes: number }>(entry.direction === "up" ? "sftp.upload" : "sftp.download", { id: files.id, ...entry.args }, request);
     entry.done = result.bytes;
     entry.total = result.bytes;
     entry.state = "done";
-    ok = true;
-    if (direction === "up") await browse(files, files.path);
   } catch (error) {
-    entry.state = "error";
-    entry.message = message(error);
+    const text = message(error);
+    entry.state = text === "cancelled" ? "cancelled" : "error";
+    entry.message = entry.state === "error" ? text : undefined;
+  }
+  entry.request = undefined;
+  entry.finished = Date.now();
+  waiters.get(entry.id)?.(entry.state === "done");
+  waiters.delete(entry.id);
+  // The folder shown is listed again once the last upload into it ends.
+  const into = (item: Transfer) => item.direction === "up" && parentPath(item.args.remote) === files.path;
+  if (entry.state === "done" && into(entry) && !files.transfers.some(item => into(item) && (item.state === "queued" || item.state === "running"))) void browse(files, files.path);
+  pump(files);
+  render();
+}
+
+/** The folder a remote path is in. */
+export function parentPath(path: string): string {
+  return path.replace(/\/[^/]*\/?$/, "") || "/";
+}
+
+/** Stops a running transfer or takes a queued one out of the queue. */
+export function cancelTransfer(files: FilesInfo, entry: Transfer): void {
+  if (entry.state === "queued") {
+    entry.state = "cancelled";
+    entry.finished = Date.now();
+    waiters.get(entry.id)?.(false);
+    waiters.delete(entry.id);
+  } else if (entry.state === "running" && entry.request !== undefined) {
+    attempt(() => core().call({ op: "sftp.cancel", target: entry.request }));
   }
   render();
-  return ok;
+}
+
+/** Queues a failed or cancelled transfer again. */
+export function retryTransfer(files: FilesInfo, entry: Transfer): void {
+  if (entry.state !== "error" && entry.state !== "cancelled") return;
+  Object.assign(entry, { state: "queued", done: 0, message: undefined, started: undefined, finished: undefined });
+  pump(files);
+  render();
+}
+
+export function retryFailed(files: FilesInfo): void {
+  for (const entry of files.transfers) if (entry.state === "error" || entry.state === "cancelled") Object.assign(entry, { state: "queued", done: 0, message: undefined, started: undefined, finished: undefined });
+  pump(files);
+  render();
+}
+
+export function cancelAll(files: FilesInfo): void {
+  for (const entry of files.transfers) cancelTransfer(files, entry);
+}
+
+/** Takes finished transfers off the list: one, or every one in `states`. */
+export function clearTransfers(files: FilesInfo, states: readonly Transfer["state"][], only?: Transfer): void {
+  files.transfers = files.transfers.filter(entry => (only && entry !== only) || !states.includes(entry.state));
+  render();
+}
+
+export function pauseTransfers(files: FilesInfo, paused: boolean): void {
+  files.paused = paused;
+  pump(files);
+  render();
 }
 
 export function download(files: FilesInfo, entry: RemoteEntry, local: string): Promise<boolean> {
-  return transfer(files, "down", entry.name, { remote: joinPath(files.path, entry.name), local }, entry.size);
+  return enqueue(files, "down", entry.name, { remote: joinPath(files.path, entry.name), local }, entry.size);
 }
 
 /** Sends a local file into the folder shown, or over `remote` when given. */
 export function upload(files: FilesInfo, local: string, remote?: string): void {
-  void transfer(files, "up", baseName(local), { local, remote: remote ?? joinPath(files.path, baseName(local)) });
+  void enqueue(files, "up", baseName(local), { local, remote: remote ?? joinPath(files.path, baseName(local)) });
 }
 
 function baseName(path: string): string {
@@ -1069,9 +1162,22 @@ export function planUpload(action: ConflictAction, source: FileFacts, target: Fi
  * Sends local files into the folder shown, one after another. A file the folder already has
  * is answered by the saved choice, by the choice kept for these files, or by asking.
  */
-export async function uploadFiles(files: FilesInfo, locals: string[]): Promise<void> {
+export async function uploadFiles(files: FilesInfo, locals: string[], dir = files.path): Promise<void> {
+  const batch: UploadBatch = { skipped: 0, stopped: false };
+  await uploadInto(files, locals, dir, batch);
+  if (batch.skipped) toast(plural(batch.skipped, "{count} file skipped", "{count} files skipped"));
+}
+
+/** The files picked together: the conflict answer kept for them, how many were skipped, and a cancel. */
+interface UploadBatch {
+  kept?: ConflictAction;
+  skipped: number;
+  stopped: boolean;
+}
+
+/** Uploads into `dir`; a local folder is made there and filled with what it holds. */
+async function uploadInto(files: FilesInfo, locals: string[], dir: string, batch: UploadBatch): Promise<void> {
   if (locals.length === 0) return;
-  const dir = files.path;
   let entries: RemoteEntry[];
   try {
     // Listed now, not taken from the screen: the folder may have changed since it was shown.
@@ -1080,49 +1186,77 @@ export async function uploadFiles(files: FilesInfo, locals: string[]): Promise<v
     return toast(message(error), "error");
   }
   const taken = new Set(entries.map(entry => entry.name));
-  let kept: ConflictAction | undefined;
-  let skipped = 0;
+  let made = false;
   for (const local of locals) {
+    if (batch.stopped) break;
     const name = baseName(local);
     const existing = entries.find(entry => entry.name === name);
+    const stat = attempt(() => core().call<FileFacts & { directory?: boolean }>({ op: "file.stat", path: local }));
+    if (!stat) {
+      toast(ui.error ?? t("Could not read {name}", { name }), "error");
+      continue;
+    }
+    if (stat.directory) {
+      if (existing && !existing.directory) {
+        toast(t("{name} is a file on the server; folder not sent", { name }), "error");
+        continue;
+      }
+      const remote = joinPath(dir, name);
+      const children = attempt(() => core().call<{ name: string }[]>({ op: "file.list", path: local }));
+      if (!children) {
+        toast(ui.error ?? t("Could not read {name}", { name }), "error");
+        continue;
+      }
+      try {
+        if (!existing) {
+          await sftpRequest("sftp.mkdir", { id: files.id, path: remote });
+          made = true;
+        }
+      } catch (error) {
+        toast(message(error), "error");
+        continue;
+      }
+      taken.add(name);
+      await uploadInto(files, children.map(child => join(local, child.name)), remote, batch);
+      continue;
+    }
     if (!existing) {
       taken.add(name);
-      void transfer(files, "up", name, { local, remote: joinPath(dir, name) });
+      void enqueue(files, "up", name, { local, remote: joinPath(dir, name) }, stat.size);
       continue;
     }
     if (existing.directory) {
       toast(t("{name} is a folder on the server; not sent", { name }), "error");
       continue;
     }
-    const stat = attempt(() => core().call<FileFacts>({ op: "file.stat", path: local }));
-    if (!stat) {
-      toast(ui.error ?? t("Could not read {name}", { name }), "error");
-      continue;
-    }
     const target: FileFacts = { size: existing.size, modified: existing.modified };
     const saved = ui.transferSettings.uploadConflict;
-    let action = kept ?? (saved && saved !== "ask" ? saved : undefined);
+    let action = batch.kept ?? (saved && saved !== "ask" ? saved : undefined);
     let rename = freeName(name, taken);
     if (!action) {
       const answer = await askConflict({ local, remote: joinPath(dir, name), source: stat, target, action: "overwrite", rename, always: false, queueOnly: false });
-      if (!answer) break;
+      if (!answer) {
+        batch.stopped = true;
+        break;
+      }
       action = answer.action;
       if (answer.action === "rename" && answer.rename.trim()) rename = answer.rename.trim();
       if (answer.always) {
-        kept = action;
+        batch.kept = action;
         if (!answer.queueOnly) saveTransferSettings({ uploadConflict: action });
       }
     }
     const plan = planUpload(action, stat, target);
     if (!plan) {
-      skipped++;
+      batch.skipped++;
       continue;
     }
     const remote = plan === "rename" ? joinPath(dir, rename) : joinPath(dir, name);
     taken.add(plan === "rename" ? rename : name);
-    void transfer(files, "up", plan === "rename" ? rename : name, { local, remote, offset: plan === "rename" ? 0 : plan.offset });
+    void enqueue(files, "up", plan === "rename" ? rename : name, { local, remote, offset: plan === "rename" ? 0 : plan.offset }, stat.size);
   }
-  if (skipped) toast(plural(skipped, "{count} file skipped", "{count} files skipped"));
+  // Folders made here show up at once, even with nothing inside to send.
+  if (made && dir === files.path) void browse(files, files.path);
 }
 
 // --- Downloads and editing -------------------------------------------------------------------
@@ -1137,9 +1271,12 @@ export interface TransferSettings {
   editor: string;
   /** What an upload does over an existing file: `ask`, or the choice made with "Always use this action". */
   uploadConflict?: "ask" | ConflictAction;
+  /** Transfers of one file browser that run at once; the rest wait in the queue. */
+  concurrent?: number;
 }
 
 const DEFAULT_TRANSFERS: TransferSettings = { download: "ask", folder: "", editor: "" };
+const DEFAULT_CONCURRENT = 2;
 
 function loadTransferSettings(list: <T>(kind: string) => VaultRecord<T>[]): void {
   const saved = list<Partial<TransferSettings>>("settings").find(record => record.id === "transfers")?.data;
@@ -1151,6 +1288,8 @@ let transfersSave: ReturnType<typeof setTimeout> | undefined;
 /** Changes the transfer settings at once; typing in a field saves once it pauses (`later`). */
 export function saveTransferSettings(change: Partial<TransferSettings>, later = false): void {
   ui.transferSettings = { ...ui.transferSettings, ...change };
+  // A higher limit starts what was waiting at once.
+  if (change.concurrent) for (const tab of ui.tabs) if (tab.files) pump(tab.files);
   clearTimeout(transfersSave);
   const save = () => { void attemptAsync({ op: "records.put", kind: "settings", id: "transfers", data: ui.transferSettings }); };
   if (later) transfersSave = setTimeout(save, 600);
@@ -1197,6 +1336,54 @@ export async function saveDownload(files: FilesInfo, entry: RemoteEntry): Promis
   }
   const local = await dialogs.save(entry.name);
   if (local) void download(files, entry, local);
+}
+
+/**
+ * Downloads files and folders, folders with all they hold: one file as `saveDownload` does,
+ * more into the download folder or a folder picked for them. `pick` always asks for the folder.
+ */
+export async function saveDownloads(files: FilesInfo, entries: RemoteEntry[], pick = false): Promise<void> {
+  if (entries.length === 0) return;
+  if (!pick && entries.length === 1 && !entries[0]!.directory) return saveDownload(files, entries[0]!);
+  let folder: string | undefined;
+  if (!pick && ui.transferSettings.download === "folder") {
+    folder = downloadFolder();
+    try {
+      mkdirSync(folder, { recursive: true });
+    } catch (error) {
+      toast(t("Could not use the download folder: {error}", { error: message(error) }), "error");
+      folder = undefined;
+    }
+  }
+  folder ??= await dialogs.folder(t("Download to"));
+  if (folder) await downloadEntries(files, entries, folder);
+}
+
+/** Queues the downloads of `entries` of the remote `dir` into a local folder; never over a local file. */
+export async function downloadEntries(files: FilesInfo, entries: RemoteEntry[], folder: string, dir = files.path): Promise<void> {
+  for (const entry of entries) {
+    const remote = joinPath(dir, entry.name);
+    const local = freePath(folder, entry.name);
+    if (!entry.directory) {
+      void enqueue(files, "down", entry.name, { remote, local }, entry.size);
+      continue;
+    }
+    try {
+      mkdirSync(local, { recursive: true });
+      await downloadEntries(files, await sftpRequest<RemoteEntry[]>("sftp.list", { id: files.id, path: remote }), local, remote);
+    } catch (error) {
+      toast(message(error), "error");
+    }
+  }
+}
+
+/** Shows a downloaded file's folder in the system's file manager. */
+export function revealLocal(path: string): void {
+  try {
+    openExternal(fileUri(dirname(path)));
+  } catch (error) {
+    toast(message(error), "error");
+  }
 }
 
 /** Splits a command line into words; quotes keep a path with spaces in one piece. */
@@ -1262,7 +1449,7 @@ export async function editRemote(files: FilesInfo, entry: RemoteEntry): Promise<
     return toast(message(error), "error");
   }
   const remote = joinPath(files.path, entry.name);
-  if (await transfer(files, "down", entry.name, { remote, local }, entry.size, { local, remote })) openLocalFile(local);
+  if (await enqueue(files, "down", entry.name, { remote, local }, entry.size, { local, remote })) openLocalFile(local);
 }
 
 /** Sends the edited copy of a file back over the original. */
@@ -1270,22 +1457,59 @@ export function uploadEdited(files: FilesInfo, item: Transfer): void {
   if (item.edit) upload(files, item.edit.local, item.edit.remote);
 }
 
-export async function makeDirectory(files: FilesInfo, name: string): Promise<void> {
+/** Makes a folder in the folder shown; `enter` opens it once made. */
+export async function makeDirectory(files: FilesInfo, name: string, enter = false): Promise<void> {
+  const path = joinPath(files.path, name);
   try {
-    await sftpRequest("sftp.mkdir", { id: files.id, path: joinPath(files.path, name) });
+    await sftpRequest("sftp.mkdir", { id: files.id, path });
+    await browse(files, enter ? path : files.path);
+  } catch (error) {
+    toast(message(error), "error");
+  }
+}
+
+/** Makes an empty file in the folder shown; an existing name is refused, not emptied. */
+export async function makeFile(files: FilesInfo, name: string): Promise<void> {
+  try {
+    await sftpRequest("sftp.touch", { id: files.id, path: joinPath(files.path, name) });
     await browse(files, files.path);
   } catch (error) {
     toast(message(error), "error");
   }
 }
 
-export async function removeEntry(files: FilesInfo, entry: RemoteEntry): Promise<void> {
-  try {
-    await sftpRequest("sftp.remove", { id: files.id, path: joinPath(files.path, entry.name), directory: entry.directory });
-    await browse(files, files.path);
-  } catch (error) {
-    toast(message(error), "error");
+/** Deletes entries of the folder shown, folders with everything inside them. */
+export async function removeEntries(files: FilesInfo, entries: RemoteEntry[]): Promise<void> {
+  for (const entry of entries) {
+    try {
+      await sftpRequest("sftp.remove", { id: files.id, path: joinPath(files.path, entry.name), directory: entry.directory, recursive: true });
+    } catch (error) {
+      toast(`${entry.name}: ${message(error)}`, "error");
+    }
   }
+  await browse(files, files.path);
+}
+
+/** The entries of `dir` that can go into `target`: not those already there, nor a folder into itself or below it. */
+export function movableEntries(dir: string, entries: RemoteEntry[], target: string): RemoteEntry[] {
+  return entries.filter(entry => {
+    const from = joinPath(dir, entry.name);
+    return dir !== target && target !== from && !target.startsWith(`${from}/`);
+  });
+}
+
+/** Moves entries of the folder shown into the remote folder `target`; a folder never into itself. */
+export async function moveEntries(files: FilesInfo, entries: RemoteEntry[], target: string): Promise<void> {
+  const moving = movableEntries(files.path, entries, target);
+  if (moving.length === 0) return;
+  for (const entry of moving) {
+    try {
+      await sftpRequest("sftp.rename", { id: files.id, from: joinPath(files.path, entry.name), to: joinPath(target, entry.name) });
+    } catch (error) {
+      toast(`${entry.name}: ${message(error)}`, "error");
+    }
+  }
+  await browse(files, files.path);
 }
 
 export async function renameEntry(files: FilesInfo, entry: RemoteEntry, name: string): Promise<void> {
@@ -1297,16 +1521,19 @@ export async function renameEntry(files: FilesInfo, entry: RemoteEntry, name: st
   }
 }
 
-/** `chmod`: sets the permission bits of an entry (`0o755`), then lists the folder again. */
-export async function chmodEntry(files: FilesInfo, entry: RemoteEntry, mode: number): Promise<boolean> {
-  try {
-    await sftpRequest("sftp.chmod", { id: files.id, path: joinPath(files.path, entry.name), mode: mode & 0o7777 });
-    await browse(files, files.path);
-    return true;
-  } catch (error) {
-    toast(message(error), "error");
-    return false;
+/** `chmod`: sets the permission bits of entries (`0o755`), then lists the folder again; true when all took it. */
+export async function chmodEntries(files: FilesInfo, entries: RemoteEntry[], mode: number): Promise<boolean> {
+  let ok = true;
+  for (const entry of entries) {
+    try {
+      await sftpRequest("sftp.chmod", { id: files.id, path: joinPath(files.path, entry.name), mode: mode & 0o7777 });
+    } catch (error) {
+      toast(`${entry.name}: ${message(error)}`, "error");
+      ok = false;
+    }
   }
+  await browse(files, files.path);
+  return ok;
 }
 
 /** A shell's title, shortened: shells often report their own full path. */
@@ -1498,7 +1725,7 @@ export function listen(): void {
       case "sftp.progress": {
         for (const tab of ui.tabs) {
           const entry = tab.files?.transfers.find(item => item.request === Number(event.request));
-          if (entry) entry.done = Number(event.done);
+          if (entry && entry.state === "running") entry.done = Number(event.done);
         }
         break;
       }
