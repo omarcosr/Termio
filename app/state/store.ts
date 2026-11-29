@@ -8,6 +8,7 @@ import { plural, setLanguage, t, type Key, type LanguageChoice } from "../i18n";
 import type { Message } from "../i18n/messages";
 import { loadNameFilters } from "./filters";
 import { loadCommandUse } from "./commands";
+import { loadFolderHistory, noteFolder } from "./folderHistory";
 import { loadShortcuts } from "./shortcuts";
 import { openStartFolder } from "./folders";
 import { appendLog, logLine, type SftpLogLine } from "./sftpLog";
@@ -138,6 +139,10 @@ export interface FilesInfo {
   path: string;
   entries: RemoteEntry[];
   loading: boolean;
+  /** The folder being opened, shown in the path bar before its listing arrives. */
+  target?: string;
+  /** Requests on the server with no progress of their own on screen (not transfers nor searches). */
+  pending?: number;
   transfers: Transfer[];
   /** The transfers panel: shown or hidden by hand; unset follows whether there are any. */
   transfersOpen?: boolean;
@@ -509,6 +514,7 @@ export function reload(): void {
   loadTransferSettings(list);
   loadNameFilters(list);
   loadCommandUse(list);
+  loadFolderHistory(list);
   loadShortcuts(list);
   const targets = core().call<Record<SyncProvider, VaultRecord<SyncSettings> | null>>({ op: "sync.settings" });
   ui.syncTargets = {};
@@ -962,8 +968,11 @@ export function saveSnippet(): void {
 let nextRequest = 1;
 const pending = new Map<number, (event: { ok: boolean; value?: unknown; error?: string }) => void>();
 
+/** Requests whose progress shows elsewhere: the transfers panel and the search dialog. */
+const OWN_PROGRESS = new Set(["sftp.upload", "sftp.download", "sftp.search"]);
+
 function sftpRequest<T>(op: string, args: Record<string, unknown>, request = nextRequest++): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
+  const sent = new Promise<T>((resolve, reject) => {
     pending.set(request, event => event.ok ? resolve(event.value as T) : reject(new Error(event.error)));
     try {
       core().call({ op, request, ...args });
@@ -971,6 +980,14 @@ function sftpRequest<T>(op: string, args: Record<string, unknown>, request = nex
       pending.delete(request);
       reject(error);
     }
+  });
+  const files = OWN_PROGRESS.has(op) ? undefined : filesById(args.id as number);
+  if (!files) return sent;
+  files.pending = (files.pending ?? 0) + 1;
+  render();
+  return sent.finally(() => {
+    files.pending! -= 1;
+    render();
   });
 }
 
@@ -996,14 +1013,18 @@ export function joinPath(dir: string, name: string): string {
 /** Lists a remote folder; a failure is shown as `failure` words it, else as the error alone. */
 export async function browse(files: FilesInfo, path: string, failure?: (error: string) => string): Promise<void> {
   files.loading = true;
+  files.target = path;
   render();
   try {
     files.entries = await sftpRequest<RemoteEntry[]>("sftp.list", { id: files.id, path });
+    if (path !== files.path) void noteFolder("remote", path);
     files.path = path;
   } catch (error) {
     toast(failure ? failure(message(error)) : message(error), "error");
   } finally {
     files.loading = false;
+    // A later browse owns the target now.
+    if (files.target === path) files.target = undefined;
     render();
   }
 }

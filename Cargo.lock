@@ -3009,6 +3009,7 @@ dependencies = [
  "termio-vault",
  "termio-vt",
  "tokio",
+ "unicode-width",
  "ureq",
  "windows",
  "xsalsa20poly1305",

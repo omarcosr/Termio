@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { browse, downloadEntries, joinPath, makeDirectory, refresh, toast, ui, type FilesInfo, type RemoteEntry } from "./store";
 import { localStartFolder } from "./folders";
+import { noteFolder } from "./folderHistory";
 import { t } from "../i18n";
 import { ANDROID, compact } from "../ui/kit";
 
@@ -30,6 +31,10 @@ export interface LocalState {
   lastClick?: { name: string; at: number };
   /** The path field's text while it is edited. */
   typed?: string;
+  /** The path field was pressed: its history shows under it. */
+  editing?: boolean;
+  /** The history folder the arrows picked under the path field. */
+  pick?: number;
   /** What a drag is over: a folder's name, ".." for the parent, "" for the list. */
   dropOver?: string;
   /** Finished downloads into the folder shown, last counted: one more lists it again. */
@@ -228,11 +233,15 @@ function show(files: FilesInfo, path: string, entries: RemoteEntry[]): void {
     state.anchor = undefined;
     state.lastClick = undefined;
     state.arrived = undefined;
+    // The list of drives is no folder to come back to.
+    if (path) void noteFolder("local", path);
   }
   state.path = path;
   state.entries = entries;
   state.error = undefined;
   state.typed = undefined;
+  state.editing = false;
+  state.pick = undefined;
   remembered.path = path;
   refresh();
 }

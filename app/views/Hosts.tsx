@@ -17,7 +17,7 @@ import { AuditCard, AuditChip } from "./Audit";
 import { Glyph } from "../ui/icons";
 import { ANDROID, Action, compact, dialogWidth, Field, gutter, Hint, IconAction, Label, Segments, TextField, mono, relativeTime, touch } from "../ui/kit";
 import { color, labels, radius } from "../ui/tokens";
-import { locale, t } from "../i18n";
+import { compareNames, t } from "../i18n";
 
 let quick = "";
 /** Whether the title bar has room for the quick-connect field; the hosts page shows it otherwise. */
@@ -403,7 +403,7 @@ function Editor() {
             </Column>
           )}
           {(() => {
-            const groups = [...new Set(ui.hosts.map(host => host.data.group?.trim() ?? "").filter(Boolean))].sort((a, b) => a.localeCompare(b, locale()));
+            const groups = [...new Set(ui.hosts.map(host => host.data.group?.trim() ?? "").filter(Boolean))].sort(compareNames);
             const typed = data.group?.trim() ?? "";
             return (
               <Column gap={6} style={{ minWidth: 0 }}>
@@ -451,7 +451,7 @@ const ORDERS = (): { value: Order; label: string }[] => [
   { value: "group", label: t("Group") },
 ];
 
-const byName = (a: VaultRecord<HostData>, b: VaultRecord<HostData>) => a.data.name.localeCompare(b.data.name);
+const byName = (a: VaultRecord<HostData>, b: VaultRecord<HostData>) => compareNames(a.data.name, b.data.name);
 /** Most recently connected first; hosts never opened follow, by name. */
 const byRecent = (a: VaultRecord<HostData>, b: VaultRecord<HostData>) => (b.data.lastConnected ?? 0) - (a.data.lastConnected ?? 0) || byName(a, b);
 
@@ -463,7 +463,7 @@ function sections(visible: VaultRecord<HostData>[]): [string, VaultRecord<HostDa
     const group = host.data.group?.trim() || "";
     groups.set(group, [...(groups.get(group) ?? []), host]);
   }
-  return [...groups.entries()].sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)));
+  return [...groups.entries()].sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : compareNames(a, b)));
 }
 
 function HostFilter() {

@@ -6,6 +6,7 @@ use crate::events;
 use crate::session::{KeyEvent, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, PointerEvent, PointerPhase, Select, SelectionView, Session};
 use crate::surface::{Invalidator, Scene};
 use serde_json::json;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use termio_render::{Canvas, FontMetrics, Fonts, GlyphStyle, Rect, Rgb};
@@ -13,6 +14,7 @@ use termio_transport::{Sink, Transport};
 use termio_vt::{
     CellView, Color, CursorShape, CursorView, Damage, KeyMods, MouseAction, SelectionKind, Theme, Vt, VtEvent, encode_key, encode_mouse,
 };
+use unicode_width::UnicodeWidthChar;
 
 /// Font size and inner margin, in layout pixels.
 const FONT_SIZE: f32 = 13.0;
@@ -90,27 +92,703 @@ struct Click {
     count: u8,
 }
 
-/// Mosh-style local echo. Typed characters show at once, underlined, and the server's echo
-/// replaces them a round trip later. Nothing is shown until the server has proved it echoes on
-/// this line, so passwords and programs that draw their own input never get a fake character;
-/// Enter, a mismatch or a silent server withdraw that trust.
+/// Local echo after mosh's prediction engine: keys that edit the input line are drawn at once,
+/// exactly as the shell will draw them, and the server's echo replaces them a round trip later.
+/// Guesses come in groups (mosh's epochs). Enter, any key whose effect cannot be guessed, and
+/// a wrong guess start a new group, and a group is drawn only once the server has drawn one of
+/// its guesses where it was guessed. A password prompt never echoes, so what is typed at it is
+/// never drawn, and neither are the keys of a vi-mode shell's command mode.
 #[derive(Default)]
 struct Predict {
     enabled: bool,
-    trusted: bool,
-    /// Line, column and character, oldest first, with when the first was typed.
-    pending: Vec<(usize, usize, char)>,
-    since: Option<Instant>,
-    /// Lines to repaint because a prediction appeared or went away.
+    /// The group new guesses join, and the newest group the server has confirmed.
+    group: u64,
+    confirmed: u64,
+    /// The link is slow enough for guesses to be worth drawing (mosh's SRTT trigger).
+    slow: bool,
+    /// The visible line every guess is on.
+    line: usize,
+    guesses: Vec<Guess>,
+    /// Cursor columns, oldest first, each with the keystroke that leaves the cursor there and its
+    /// group; the first is where the server's cursor was when guessing started.
+    path: Vec<(u64, usize, u64)>,
+    /// Keystrokes the server has not shown yet, with when each was typed.
+    stamps: VecDeque<(u64, Instant)>,
+    epoch: u64,
+    /// Lines to repaint because a guess appeared or went away.
     stale: Vec<usize>,
+    /// Keys were typed since the line started, so text left of the cursor is not just the prompt.
+    edited: bool,
+    /// The line ended and the server has not answered since: the next prompt is not drawn yet.
+    waiting: bool,
+    /// Keys were typed while waiting, so the text left of the cursor holds more than the prompt.
+    typed_ahead: bool,
+    /// One of them did more than append a character.
+    ahead_moved: bool,
+    /// How many characters they appended.
+    ahead_inserts: usize,
+    /// The prompt Ctrl+L redraws, word for word: where the input starts once it is back.
+    redrawn: Option<String>,
+    /// The line ended in a way that leaves an empty input at the next prompt.
+    fresh: bool,
+    /// The first input cell, and the column after the last input character while it is known.
+    /// Edits move only the input, never what the shell drew after it (a right prompt, a hint).
+    home: Option<(usize, usize)>,
+    end: Option<usize>,
+    /// Where the confirmed group was confirmed: a grid line and the text before a column of it.
+    /// Over SSH no acknowledgement tells when the server has read a key (mosh has one), so once
+    /// the server draws something else there it has moved on without a key, perhaps to a
+    /// password prompt, and nothing is drawn until it echoes again.
+    anchor: Option<(usize, usize, String)>,
+    /// Echo round trips, smoothed as RFC 6298 smooths TCP's.
+    srtt: Option<Duration>,
+    rttvar: Duration,
+    /// When the timer that repaints for an overdue guess fires.
+    armed: Option<Instant>,
+    /// RFC 6298 §5.5: each expiry doubles the timeout until a round trip is measured again.
+    backoff: u32,
+    /// Where the server's cursor was after its last output.
+    last_cursor: Option<(usize, usize)>,
+    /// The newest keystroke before a key that was not guessed and may have erased input, and
+    /// when that key was sent.
+    barrier: Option<(u64, Instant)>,
+    /// mosh's glitch trigger: set by a guess outstanding for the glitch time, it keeps guesses
+    /// drawn on a fast link until that many quick confirmations wear it down.
+    glitch: u32,
+    quick_at: Option<Instant>,
+}
+
+/// A cell as the server is expected to draw it.
+struct Guess {
+    column: usize,
+    cell: CellView,
+    /// What the cell may still show while the server catches up: what it showed before, then
+    /// every earlier guess for it.
+    before: Vec<char>,
+    epoch: u64,
+    group: u64,
+    /// The character typed or erased, rather than input the edit moved along.
+    hard: bool,
+}
+
+/// mosh's thresholds, held against its send interval (half the smoothed round trip, kept within
+/// 20–250 ms): guesses are drawn above the high mark and stop at the low mark with nothing
+/// drawn; a guess outstanding for the glitch time arms the glitch trigger for that many quick
+/// confirmations, at most one per repair interval.
+const SLOW_HIGH: Duration = Duration::from_millis(30);
+const SLOW_LOW: Duration = Duration::from_millis(20);
+const GLITCH: Duration = Duration::from_millis(250);
+const GLITCH_REPAIR_COUNT: u32 = 10;
+const GLITCH_REPAIR_INTERVAL: Duration = Duration::from_millis(150);
+
+/// The keys mosh predicts. Home, End and Delete are left out as mosh leaves them: shells bind
+/// them differently (a stock zsh inserts `~` for Delete).
+#[derive(Clone, Copy)]
+enum Edit {
+    Insert(char),
+    Erase,
+    Left,
+    Right,
+}
+
+/// What sudo-rs and `pwfeedback` draw for each key of a password: it proves no echo.
+const MASK: char = '*';
+
+fn norm(ch: char) -> char {
+    if ch == '\0' { ' ' } else { ch }
 }
 
 impl Predict {
-    fn withdraw(&mut self, trusted: bool) {
-        self.stale.extend(self.pending.iter().map(|&(line, _, _)| line));
-        self.pending.clear();
-        self.since = None;
-        self.trusted = trusted;
+    fn new() -> Self {
+        // The first prompt starts with an empty input, as one after Enter does; the link counts
+        // as slow until a round trip is measured, as mosh starts out.
+        Self { group: 1, slow: true, fresh: true, ..Self::default() }
+    }
+
+    /// Guesses from here on are drawn only once the server confirms one of them.
+    fn become_tentative(&mut self) {
+        self.group += 1;
+    }
+
+    /// Whether guesses of `group` may be drawn now.
+    fn shows(&self, group: u64) -> bool {
+        group <= self.confirmed && (self.slow || self.glitch > 0)
+    }
+
+    fn withdraw(&mut self) {
+        self.stale.push(self.line);
+        self.guesses.clear();
+        self.path.clear();
+        self.stamps.clear();
+        self.end = None;
+        self.anchor = None;
+        self.barrier = None;
+        self.become_tentative();
+    }
+
+    /// The server stayed silent past the timeout.
+    fn expire(&mut self) {
+        self.backoff = (self.backoff + 1).min(6);
+        self.withdraw();
+    }
+
+    /// Drops the guesses of tentative group `group` and later, which the server contradicted,
+    /// keeping those of confirmed groups (mosh's kill_epoch).
+    fn kill(&mut self, group: u64) {
+        self.stale.push(self.line);
+        self.guesses.retain(|guess| guess.group < group);
+        self.path.retain(|&(_, _, of)| of < group);
+        let (guesses, path) = (&self.guesses, &self.path);
+        self.stamps.retain(|&(epoch, _)| guesses.iter().any(|guess| guess.epoch == epoch) || path.iter().any(|&(of, _, _)| of == epoch));
+        if self.guesses.is_empty() && self.path.len() <= 1 {
+            self.path.clear();
+            self.barrier = None;
+        }
+        self.end = None;
+        self.become_tentative();
+    }
+
+    /// The input line is no longer where it was: forget it.
+    fn lose_line(&mut self) {
+        self.withdraw();
+        self.home = None;
+    }
+
+    /// How long a guess may wait for the server: RFC 6298's retransmission timeout over the echo
+    /// round trips seen, never under its one second, doubled per expiry and at most 60 s.
+    fn timeout(&self) -> Duration {
+        let base = self.srtt.map_or(Duration::from_secs(1), |srtt| (srtt + self.rttvar * 4).max(Duration::from_secs(1)));
+        (base * 2u32.pow(self.backoff)).min(Duration::from_secs(60))
+    }
+
+    fn sample(&mut self, rtt: Duration) {
+        self.backoff = 0;
+        if rtt < GLITCH && self.glitch > 0 && self.quick_at.is_none_or(|at| at.elapsed() >= GLITCH_REPAIR_INTERVAL) {
+            self.glitch -= 1;
+            self.quick_at = Some(Instant::now());
+        }
+        match self.srtt {
+            None => {
+                self.srtt = Some(rtt);
+                self.rttvar = rtt / 2;
+            }
+            Some(srtt) => {
+                self.rttvar = (self.rttvar * 3 + srtt.abs_diff(rtt)) / 4;
+                self.srtt = Some((srtt * 7 + rtt) / 8);
+            }
+        }
+        let interval = (self.srtt.unwrap_or(rtt) / 2).clamp(Duration::from_millis(20), Duration::from_millis(250));
+        if interval > SLOW_HIGH {
+            self.slow = true;
+        } else if interval <= SLOW_LOW && self.guesses.is_empty() {
+            self.slow = false;
+        }
+    }
+
+    /// Where the cursor is drawn: after the newest guess that may be drawn.
+    fn cursor(&self) -> Option<(usize, usize)> {
+        self.path.iter().skip(1).rev().find(|&&(_, _, group)| self.shows(group)).map(|&(_, column, _)| (self.line, column))
+    }
+}
+
+impl State {
+    /// The text of grid line `line` before `column`.
+    fn prefix(&self, line: usize, column: usize) -> String {
+        self.vt.grid_chars(line as i32).into_iter().take(column).map(norm).collect()
+    }
+
+    /// The cursor's grid line, while it is shown.
+    fn cursor_line(&self) -> Option<usize> {
+        self.vt.cursor().and_then(|cursor| cursor.line.checked_sub(self.vt.display_offset()))
+    }
+
+    /// Keeps the confirmation only while the line it was earned on still starts as it did; the
+    /// same start on the cursor's new line (a redrawn screen) carries it there.
+    fn hold_anchor(&mut self) {
+        let Some((line, column, text)) = self.predict.anchor.clone() else { return };
+        let Some(here) = self.cursor_line() else { return };
+        if here == line && self.prefix(line, column) == text {
+            return;
+        }
+        if self.predict.path.is_empty() && self.prefix(here, column) == text {
+            self.predict.anchor = Some((here, column, text));
+            if let Some(home) = &mut self.predict.home {
+                home.0 = here;
+            }
+            self.predict.end = None;
+            return;
+        }
+        self.predict.lose_line();
+    }
+
+    /// Line `line` as painted: the grid, with the guesses on it once they may be shown.
+    fn painted_row(&self, line: usize, cells: &mut Vec<CellView>) {
+        self.vt.row(line, cells);
+        if line == self.predict.line + self.vt.display_offset() {
+            for guess in self.predict.guesses.iter().filter(|guess| self.predict.shows(guess.group)) {
+                if let Some(cell) = cells.get_mut(guess.column) {
+                    *cell = guess.cell;
+                }
+            }
+        }
+    }
+
+    /// Line `line` with every guess on it, shown or not: what the next edit starts from.
+    fn guessed_row(&self, line: usize) -> Vec<CellView> {
+        let mut cells = Vec::new();
+        self.vt.row(line, &mut cells);
+        if line == self.predict.line {
+            for guess in &self.predict.guesses {
+                if let Some(cell) = cells.get_mut(guess.column) {
+                    *cell = guess.cell;
+                }
+            }
+        }
+        cells
+    }
+
+    fn predict_key(&mut self, key: &str, mods: KeyMods, alternate_screen: bool) {
+        if !self.predict.enabled {
+            return;
+        }
+        self.predict.typed_ahead |= self.predict.waiting;
+        // Full-screen programs draw their own input anywhere on the screen.
+        if alternate_screen {
+            return self.predict.withdraw();
+        }
+        self.start_line();
+        let plain = !mods.ctrl && !mods.alt;
+        let empty = self.predict.end.is_some() && self.predict.end == self.predict.home.map(|(_, home)| home);
+        let mut chars = key.chars();
+        let edit = match (chars.next(), chars.next()) {
+            // Ctrl+L on an empty input redraws the same prompt at the top: the line starts over.
+            (Some(ch), None) if mods.ctrl && !mods.alt && empty && ch.eq_ignore_ascii_case(&'l') => {
+                let prompt = self.predict.home.map(|(line, column)| self.prefix(line, column));
+                self.end_line(true);
+                self.predict.redrawn = prompt;
+                return;
+            }
+            // AltGr arrives as Ctrl+Alt and is sent as text, as encode_key does.
+            (Some(ch), None) if plain || (mods.ctrl && mods.alt && !ch.is_ascii_alphabetic()) => (!ch.is_control()).then_some(Edit::Insert(ch)),
+            // Ctrl+C, Ctrl+J and Ctrl+M leave an empty prompt; Ctrl+U and Ctrl+O may not.
+            (Some(ch), None) if mods.ctrl && !mods.alt && matches!(ch.to_ascii_lowercase(), 'c' | 'j' | 'm' | 'u' | 'o') => {
+                // Shells send nothing for Ctrl+U on an empty input: the prompt is already there.
+                self.end_line(matches!(ch.to_ascii_lowercase(), 'c' | 'j' | 'm'));
+                self.predict.waiting = !(ch.eq_ignore_ascii_case(&'u') && empty);
+                return;
+            }
+            _ if key == "Enter" => return self.end_line(true),
+            _ if plain && !mods.shift => match key {
+                "Backspace" => Some(Edit::Erase),
+                "ArrowLeft" => Some(Edit::Left),
+                "ArrowRight" => Some(Edit::Right),
+                _ => None,
+            },
+            _ => None,
+        };
+        if self.predict.waiting {
+            // Counted in cells: a character of any other width leaves the input's end unknown.
+            match edit {
+                Some(Edit::Insert(ch)) if ch.width() == Some(1) => self.predict.ahead_inserts += 1,
+                _ => self.predict.ahead_moved = true,
+            }
+        }
+        if !edit.is_some_and(|edit| self.edit(edit)) {
+            self.unknown();
+        }
+    }
+
+    /// Pasted text is typed input too, unless it runs commands.
+    fn predict_text(&mut self, text: &str) {
+        if !self.predict.enabled {
+            return;
+        }
+        self.predict.typed_ahead |= self.predict.waiting;
+        if self.predict.waiting {
+            self.predict.ahead_moved |= text.chars().any(|ch| ch.width() != Some(1));
+            self.predict.ahead_inserts += text.chars().count();
+        }
+        if self.vt.modes().alternate_screen {
+            return self.predict.withdraw();
+        }
+        self.start_line();
+        if text.contains('\r') {
+            return self.end_line(false);
+        }
+        if text.chars().any(char::is_control) || !text.chars().all(|ch| self.edit(Edit::Insert(ch))) {
+            self.unknown();
+        }
+    }
+
+    /// The input line is done with: the next one may be a password prompt. The guesses before
+    /// it stay drawn until the server's echo replaces them.
+    fn end_line(&mut self, fresh: bool) {
+        let predict = &mut self.predict;
+        predict.become_tentative();
+        predict.home = None;
+        predict.end = None;
+        predict.anchor = None;
+        predict.barrier = None;
+        predict.edited = false;
+        predict.fresh = fresh;
+        predict.waiting = true;
+        predict.typed_ahead = false;
+        predict.ahead_moved = false;
+        predict.ahead_inserts = 0;
+        predict.redrawn = None;
+    }
+
+    /// A key whose effect cannot be guessed (Tab, history, Escape into a vi command mode): the
+    /// guesses before it stay, and those after it wait for the server to confirm one of them.
+    fn unknown(&mut self) {
+        let predict = &mut self.predict;
+        // Typed before the prompt is back: the line has not started yet.
+        if !predict.waiting {
+            predict.edited = true;
+        }
+        predict.end = None;
+        if !predict.path.is_empty() {
+            predict.barrier = Some((predict.epoch, Instant::now()));
+        }
+        predict.become_tentative();
+    }
+
+    /// Where the next key acts: after the newest guess, or at the server's cursor.
+    fn next_at(&self) -> Option<(usize, usize)> {
+        let cursor = self.vt.cursor()?;
+        Some(match self.predict.path.last() {
+            Some(&(_, column, _)) => (self.predict.line, column),
+            None => (cursor.line, cursor.column),
+        })
+    }
+
+    /// The first key, of any kind, at a prompt the server has drawn: the input starts here.
+    fn start_line(&mut self) {
+        if self.predict.edited || self.predict.waiting {
+            return;
+        }
+        let Some((line, column)) = self.next_at() else { return };
+        let prompt = self.prefix(line, column);
+        // Keys typed where no prompt is drawn yet end up left of the cursor once it is.
+        if prompt.trim().is_empty() {
+            self.predict.typed_ahead = true;
+            return;
+        }
+        self.predict.edited = true;
+        let redrawn = self.predict.redrawn.take();
+        if !std::mem::take(&mut self.predict.typed_ahead) {
+            self.predict.home = Some((line, column));
+            self.predict.end = self.predict.fresh.then_some(column);
+        } else if let Some(redrawn) = redrawn.filter(|redrawn| prompt.starts_with(redrawn.as_str())) {
+            // The same prompt is back with the keys typed meanwhile after it. If they only added
+            // characters and every one has been echoed, the cursor is at the end of the input.
+            let home = redrawn.chars().count();
+            self.predict.home = Some((line, home));
+            self.predict.end = (!self.predict.ahead_moved && column - home == self.predict.ahead_inserts).then_some(column);
+        }
+    }
+
+    /// Guesses what an editing key does to the input line; false when that cannot be known.
+    fn edit(&mut self, edit: Edit) -> bool {
+        // The next prompt is not drawn yet, so there is nowhere to guess.
+        if self.predict.waiting {
+            return false;
+        }
+        let Some((line, column)) = self.next_at() else { return false };
+        let (columns, _) = self.vt.size();
+        let row = self.guessed_row(line);
+        if column >= row.len() {
+            return false;
+        }
+        let home = self.predict.home.filter(|&(home_line, _)| home_line == line).map(|(_, home)| home);
+        let end = self.predict.end.filter(|_| home.is_some());
+        let blank = |column: usize| norm(row[column].ch) == ' ';
+        // With the input's end unknown, only a blank that is not a space between words (a blank
+        // after it too) is taken for the end of the input.
+        let at_end = |column: usize| blank(column) && (column + 1 >= row.len() || blank(column + 1));
+        let narrow =|from: usize, to: usize| row[from..to].iter().all(|cell| !cell.wide && !cell.spacer);
+        let foreground = self.vt.theme().foreground;
+        let plain = |cell: CellView, ch: char| CellView {
+            ch,
+            combining: None,
+            fg: foreground,
+            bold: false,
+            italic: false,
+            underline: false,
+            strikeout: false,
+            wide: false,
+            spacer: false,
+            ..cell
+        };
+        let mut changes: Vec<(usize, CellView, bool)> = Vec::new();
+        let (to, new_end) = match edit {
+            Edit::Insert(ch) => {
+                if ch.width() != Some(1) {
+                    return false;
+                }
+                // Typed text takes the look of the input before it, as the shell will draw it.
+                let typed = match home {
+                    Some(home) if column > home => CellView { ch, combining: None, wide: false, spacer: false, ..row[column - 1] },
+                    _ => plain(row[column], ch),
+                };
+                match end {
+                    Some(end) if column <= end && end + 1 < columns && narrow(column, end + 1) => {
+                        changes.extend((column + 1..=end).map(|at| (at, row[at - 1], false)));
+                        changes.push((column, typed, true));
+                        (column + 1, Some(end + 1))
+                    }
+                    None if at_end(column) && column + 1 < columns && narrow(column, column + 1) => {
+                        changes.push((column, typed, true));
+                        (column + 1, None)
+                    }
+                    _ => return false,
+                }
+            }
+            Edit::Erase => {
+                match home {
+                    // The shell only rings the bell.
+                    Some(home) if column == home => return true,
+                    Some(home) if column > home => {}
+                    _ => return false,
+                }
+                match end {
+                    Some(end) if column <= end && narrow(column - 1, end) => {
+                        changes.extend((column - 1..end - 1).map(|at| (at, row[at + 1], at == column - 1)));
+                        changes.push((end - 1, plain(row[end - 1], ' '), end == column));
+                        (column - 1, Some(end - 1))
+                    }
+                    None if at_end(column) && narrow(column - 1, column) => {
+                        changes.push((column - 1, plain(row[column - 1], ' '), true));
+                        (column - 1, None)
+                    }
+                    _ => return false,
+                }
+            }
+            Edit::Left => match home {
+                Some(home) if column > home && narrow(column - 1, column) => (column - 1, end),
+                Some(home) if column == home => (column, end),
+                _ => return false,
+            },
+            Edit::Right => match end {
+                Some(end) if column < end && narrow(column, column + 1) => (column + 1, Some(end)),
+                Some(end) if column == end && blank(column) => (column, Some(end)),
+                _ => return false,
+            },
+        };
+        let predict = &mut self.predict;
+        if predict.path.is_empty() {
+            predict.line = line;
+        }
+        predict.epoch += 1;
+        let (epoch, group) = (predict.epoch, predict.group);
+        let mut changed = to != column;
+        for (at, cell, hard) in changes {
+            if let Some(guess) = predict.guesses.iter_mut().find(|guess| guess.column == at) {
+                if norm(guess.cell.ch) != norm(cell.ch) {
+                    guess.before.push(norm(guess.cell.ch));
+                    guess.epoch = epoch;
+                    guess.group = group;
+                    guess.hard = hard;
+                    changed = true;
+                }
+                guess.cell = cell;
+            } else if norm(row[at].ch) != norm(cell.ch) {
+                predict.guesses.push(Guess { column: at, cell, before: vec![norm(row[at].ch)], epoch, group, hard });
+                changed = true;
+            }
+        }
+        if changed {
+            if predict.path.is_empty() {
+                predict.path.push((epoch - 1, column, 0));
+            }
+            predict.path.push((epoch, to, group));
+            predict.stamps.push_back((epoch, Instant::now()));
+            predict.stale.push(line);
+        }
+        predict.end = new_end;
+        true
+    }
+
+    /// Holds the guesses against what the server drew (mosh's cull): a guess drawn as guessed
+    /// confirms its group and goes; a contradicted one drops its group if that was tentative,
+    /// and everything if it was already drawn.
+    fn check(&mut self) {
+        self.predict.waiting = false;
+        self.reconcile();
+    }
+
+    /// When a reply to a key sent at `sent` is overdue: RFC 6298's retransmission timeout, which
+    /// never drops below a second however steady the link (a margin of four variations alone
+    /// shrinks to nothing and passes a slightly late echo for silence). Before that, a screen
+    /// back where guessing started is the server not having caught up.
+    fn reply_due(&self, sent: Instant) -> Option<Instant> {
+        self.predict.srtt?;
+        Some(sent + self.predict.timeout())
+    }
+
+    /// When the screen may be taken as the server's answer to the outstanding typed keys (when
+    /// the oldest would otherwise be given up), and to the key that was not guessed.
+    fn replies_due(&self) -> (Option<Instant>, Option<Instant>) {
+        let typed = self.predict.stamps.front().and_then(|&(_, at)| self.reply_due(at));
+        let unguessed = self.predict.barrier.and_then(|(_, sent)| self.reply_due(sent));
+        (typed, unguessed)
+    }
+
+    fn reconcile(&mut self) {
+        self.hold_anchor();
+        let now = Instant::now();
+        let (typed_due, unguessed_due) = self.replies_due();
+        let (typed_due, unguessed_due) = (typed_due.is_some_and(|due| now >= due), unguessed_due.is_some_and(|due| now >= due));
+        let cursor = self.vt.cursor().and_then(|cursor| Some((self.cursor_line()?, cursor.column)));
+        let moved = cursor != self.predict.last_cursor;
+        self.predict.last_cursor = cursor;
+        if self.predict.path.is_empty() {
+            // Output that no outstanding guess explains (a sudo or ssh prompt after keys typed
+            // ahead): mosh learns this from its acknowledgements; here keys from now on wait for
+            // the server to echo one.
+            if moved {
+                self.predict.become_tentative();
+            }
+            return;
+        }
+        let grid: Vec<char> = self.vt.grid_chars(self.predict.line as i32).into_iter().map(norm).collect();
+        let found = |column: usize| grid.get(column).copied().unwrap_or(' ');
+        let predict = &mut self.predict;
+        // A blank, a mask, or a character the cell showed before proves nothing (mosh's
+        // CorrectNoCredit).
+        let proves = |guess: &Guess| {
+            let ch = norm(guess.cell.ch);
+            ch != ' ' && ch != MASK && !guess.before.contains(&ch)
+        };
+        let all_shown = predict.guesses.iter().all(|guess| found(guess.column) == norm(guess.cell.ch) && proves(guess));
+        // The newest keystroke the server has visibly handled, the newest group and keystroke it
+        // drew as guessed, and where that text starts.
+        let mut handled = None;
+        let mut credit = None;
+        let mut echoed = None;
+        let mut echo_column = None;
+        for guess in &predict.guesses {
+            if found(guess.column) == norm(guess.cell.ch) && proves(guess) {
+                handled = handled.max(Some(guess.epoch));
+                credit = credit.max(Some(guess.group));
+                echoed = echoed.max(Some(guess.epoch));
+                echo_column = Some(echo_column.map_or(guess.column, |column: usize| column.min(guess.column)));
+            }
+        }
+        // The newest keystroke before a key that was not guessed, which may have rewritten its input.
+        let rewritable = predict.barrier.map(|(epoch, _)| epoch);
+        // The oldest group the server contradicted.
+        let mut wrong: Option<u64> = None;
+        let mut contradicts = |group: u64| wrong = Some(wrong.map_or(group, |wrong| wrong.min(group)));
+        match cursor {
+            Some((line, column)) if line == predict.line => {
+                let &(last, last_column, _) = predict.path.last().expect("guessing has a path");
+                let start = predict.path[0].1;
+                // Back where guessing started with every guessed cell blank or as guessed: the
+                // keys were typed and erased, or a key that was not guessed erased them.
+                let erased = predict.guesses.iter().all(|guess| matches!(found(guess.column), ' ') || found(guess.column) == norm(guess.cell.ch));
+                if all_shown && column == last_column {
+                    handled = handled.max(Some(last));
+                } else if typed_due && column == start && erased && last_column == start {
+                    handled = handled.max(Some(predict.epoch));
+                } else if let Some((epoch, _)) = predict.barrier.filter(|_| unguessed_due && column == start && erased) {
+                    handled = handled.max(Some(epoch));
+                } else if let Some(&(epoch, _, _)) = predict.path.iter().find(|&&(_, at, _)| at == column) {
+                    handled = handled.max(Some(epoch));
+                } else {
+                    // Where an unguessed key moved it, the guesses typed after that key are
+                    // wrong; with none, the drawn ones are.
+                    let confirmed = predict.confirmed.max(credit.unwrap_or(0));
+                    contradicts(predict.path.iter().map(|&(_, _, group)| group).filter(|&group| group > confirmed).min().unwrap_or(0));
+                }
+            }
+            Some(_) => contradicts(0),
+            // Shells hide the cursor while they redraw.
+            None => {}
+        }
+        let done = |epoch: u64| handled.is_some_and(|handled| epoch <= handled);
+        // The oldest group guessed after the key that was not guessed: placed as if it did nothing.
+        let after = rewritable.and_then(|barrier| {
+            let guessed = predict.guesses.iter().filter(|guess| guess.epoch > barrier).map(|guess| guess.group);
+            let moved = predict.path.iter().filter(|&&(epoch, _, _)| epoch > barrier).map(|&(_, _, group)| group);
+            guessed.chain(moved).min()
+        });
+        let mut rewritten = false;
+        predict.guesses.retain(|guess| {
+            let (shown, ch) = (found(guess.column), norm(guess.cell.ch));
+            if shown == ch {
+                return !done(guess.epoch);
+            }
+            if !done(guess.epoch) && (shown == ' ' || guess.before.contains(&shown)) {
+                return true;
+            }
+            // Erased or rewritten by the key that was not guessed (Ctrl+W, then the word retyped):
+            // not a wrong guess, whenever the server's answer lands.
+            if rewritable.is_some_and(|epoch| guess.epoch <= epoch) {
+                rewritten = true;
+                return false;
+            }
+            // Input an edit moved along may sit elsewhere in the shell's redraw; only a typed or
+            // erased character tells.
+            if guess.hard {
+                contradicts(guess.group);
+            }
+            false
+        });
+        // That key changed the line, so the keys guessed after it sit where it did nothing: drop
+        // them as mosh drops a contradicted tentative group, before an echo can line up with one.
+        if rewritten && let Some(group) = after {
+            contradicts(group);
+        }
+        if let Some(handled) = handled {
+            if predict.barrier.is_some_and(|(epoch, _)| epoch <= handled) {
+                predict.barrier = None;
+            }
+            predict.path.retain(|&(epoch, _, _)| epoch >= handled);
+            while let Some(&(epoch, at)) = predict.stamps.front().filter(|&&(epoch, _)| epoch <= handled) {
+                predict.stamps.pop_front();
+                if Some(epoch) == echoed {
+                    predict.sample(at.elapsed());
+                }
+            }
+        }
+        // The closing half of a pair drawn right after its opening half, where the input was taken
+        // to end, with no guess for it: an autopair plugin added it to the input, which now ends
+        // after it, and keys typed between the halves push it right. A suggestion drawn there
+        // (fish, zsh-autosuggestions) is not part of the input and leaves the end alone.
+        if predict.home.is_some_and(|(line, _)| line == predict.line)
+            && let Some(end) = predict.end
+            && end > 0
+            && matches!((found(end - 1), found(end)), ('"', '"') | ('\'', '\'') | ('`', '`') | ('(', ')') | ('[', ']') | ('{', '}'))
+            && !predict.guesses.iter().any(|guess| guess.column == end)
+        {
+            predict.end = Some(end + 1);
+        }
+        if predict.guesses.is_empty() && predict.path.len() <= 1 {
+            predict.path.clear();
+            predict.barrier = None;
+        }
+        predict.stale.push(predict.line);
+        if let (Some(group), Some(column)) = (credit, echo_column) {
+            if predict.anchor.is_none() {
+                let column = predict.home.filter(|&(line, _)| line == predict.line).map_or(column, |(_, home)| home);
+                let line = predict.line;
+                let text = self.prefix(line, column);
+                // An empty start would match every line the server writes next.
+                if !text.trim().is_empty() {
+                    self.predict.anchor = Some((line, column, text));
+                }
+            }
+            if self.predict.anchor.is_some() {
+                self.predict.confirmed = self.predict.confirmed.max(group);
+            }
+        }
+        let predict = &mut self.predict;
+        match wrong {
+            Some(group) if group > predict.confirmed => predict.kill(group),
+            Some(_) => predict.withdraw(),
+            None => {}
+        }
     }
 }
 
@@ -171,7 +849,7 @@ impl TerminalSession {
                 padding: 0,
                 cells: Vec::new(),
                 cursor_line: None,
-                predict: Predict::default(),
+                predict: Predict::new(),
                 matches: Vec::new(),
                 current: None,
                 selecting: false,
@@ -372,27 +1050,7 @@ impl Sink for TerminalSession {
         let events = {
             let mut state = self.state();
             let events = state.vt.feed(bytes);
-            // Check what the server drew against what was predicted.
-            if !state.predict.pending.is_empty() {
-                let mut cells = std::mem::take(&mut state.cells);
-                let mut keep = Vec::new();
-                let mut wrong = false;
-                for (line, column, ch) in std::mem::take(&mut state.predict.pending) {
-                    state.vt.row(line, &mut cells);
-                    match cells.get(column).map(|cell| cell.ch) {
-                        Some(found) if found == ch => state.predict.trusted = true,
-                        Some(' ' | '\0') | None => keep.push((line, column, ch)),
-                        Some(_) => wrong = true,
-                    }
-                }
-                state.cells = cells;
-                state.predict.pending = keep;
-                if wrong {
-                    state.predict.withdraw(false);
-                } else if state.predict.pending.is_empty() {
-                    state.predict.since = None;
-                }
-            }
+            state.check();
             events
         };
         for event in events {
@@ -488,31 +1146,10 @@ impl Session for TerminalSession {
             return self.invalidator.invalidate();
         }
         let Some(bytes) = encode_key(event.key, mods, modes.application_cursor) else { return };
-        if state.predict.enabled {
-            let mut chars = event.key.chars();
-            match (chars.next(), chars.next()) {
-                (Some(ch), None) if !mods.ctrl && !mods.alt && !ch.is_control() && !modes.alternate_screen => {
-                    let (columns, _) = state.vt.size();
-                    let next = state.predict.pending.last().map(|&(line, column, _)| (line, column + 1)).or_else(|| state.vt.cursor().map(|cursor| (cursor.line, cursor.column)));
-                    if let Some((line, column)) = next.filter(|&(_, column)| column < columns) {
-                        state.predict.pending.push((line, column, ch));
-                        state.predict.since.get_or_insert_with(Instant::now);
-                        state.predict.stale.push(line);
-                    }
-                }
-                // Erasing is ordinary line editing: it keeps the trust the echo earned.
-                _ if event.key == "Backspace" => {
-                    if let Some((line, _, _)) = state.predict.pending.pop() {
-                        state.predict.stale.push(line);
-                    }
-                }
-                // Enter, arrows, control keys: the next line may be a password prompt.
-                _ => state.predict.withdraw(false),
-            }
-        }
         // Typing returns to the live screen and drops the selection.
         state.vt.scroll_to_bottom();
         state.vt.clear_selection();
+        state.predict_key(event.key, mods, modes.alternate_screen);
         drop(state);
         self.send(&bytes);
         self.invalidator.invalidate();
@@ -522,8 +1159,9 @@ impl Session for TerminalSession {
         let mut state = self.state();
         let bracketed = state.vt.modes().bracketed_paste;
         state.vt.scroll_to_bottom();
-        drop(state);
         let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+        state.predict_text(&normalized);
+        drop(state);
         if bracketed {
             // The end marker inside pasted text would let it escape the paste.
             let body = normalized.replace("\x1b[201~", "");
@@ -637,6 +1275,8 @@ impl Scene for TerminalSession {
                 return;
             }
             state.vt.resize(columns, lines, metrics.cell_w as u16, metrics.cell_h as u16);
+            // The shell rewraps and redraws its line at the new width.
+            state.predict.lose_line();
         }
         if let Some(transport) = &self.link().transport {
             self.report(transport.resize(columns as u16, lines as u16, width.min(u16::MAX as u32) as u16, height.min(u16::MAX as u32) as u16));
@@ -649,9 +1289,48 @@ impl Scene for TerminalSession {
         let metrics = state.metrics?;
         let theme = state.vt.theme();
         let (_, line_count) = state.vt.size();
+        // Once a reply is due, the screen as it stands tells whether keys were typed and erased.
+        if !state.predict.path.is_empty() {
+            state.reconcile();
+        }
+        // A server that stays silent past the timeout is not echoing: stop guessing.
+        let timeout = state.predict.timeout();
+        let (typed_due, unguessed_due) = state.replies_due();
+        if let Some(&(_, typed)) = state.predict.stamps.front() {
+            let deadline = typed + timeout;
+            let now = Instant::now();
+            if now >= deadline {
+                state.predict.expire();
+            } else {
+                if now >= typed + GLITCH && state.predict.glitch < GLITCH_REPAIR_COUNT {
+                    state.predict.glitch = GLITCH_REPAIR_COUNT;
+                }
+                // On a fast link guesses appear once one is outstanding for the glitch time.
+                let shown = state.predict.slow || state.predict.glitch > 0;
+                let wake = if shown { deadline } else { (typed + GLITCH).min(deadline) };
+                let wake = [typed_due, unguessed_due].into_iter().flatten().filter(|&due| due > now).fold(wake, Instant::min);
+                let line = state.predict.line;
+                state.predict.stale.push(line);
+                if state.predict.armed.is_none_or(|armed| armed <= now || wake < armed) {
+                    // Nothing else may repaint a silent session, so a timer does.
+                    state.predict.armed = Some(wake);
+                    let invalidator = self.invalidator.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(wake.saturating_duration_since(Instant::now()));
+                        invalidator.invalidate();
+                    });
+                }
+            }
+        }
+        let offset = state.vt.display_offset();
+        let guessed = state.predict.cursor().map(|(line, column)| (line + offset, column));
         let cursor = state.vt.cursor().map(|mut cursor| {
             if cursor.shape == CursorShape::Block && let Some(shape) = with_prefs(|prefs| prefs.and_then(|prefs| prefs.cursor)) {
                 cursor.shape = shape;
+            }
+            if let Some((line, column)) = guessed {
+                cursor.line = line;
+                cursor.column = column;
             }
             cursor
         });
@@ -673,11 +1352,9 @@ impl Scene for TerminalSession {
             }
         }
         state.cursor_line = cursor.map(|cursor| cursor.line);
-        // A server that stays silent for a second is not echoing: stop guessing.
-        if state.predict.since.is_some_and(|since| since.elapsed() > Duration::from_secs(1)) {
-            state.predict.withdraw(false);
-        }
         for line in std::mem::take(&mut state.predict.stale) {
+            // Guesses sit on grid lines; the view may be scrolled into history.
+            let line = line + offset;
             if line < line_count && !lines.contains(&line) {
                 lines.push(line);
             }
@@ -685,7 +1362,7 @@ impl Scene for TerminalSession {
         let mut cells = std::mem::take(&mut state.cells);
         let mut dirty = Rect::default();
         for &line in &lines {
-            state.vt.row(line, &mut cells);
+            state.painted_row(line, &mut cells);
             if !state.matches.is_empty() {
                 let grid_line = line as i32 - state.vt.display_offset() as i32;
                 for (index, &(match_line, start, length)) in state.matches.iter().enumerate() {
@@ -704,17 +1381,6 @@ impl Scene for TerminalSession {
             dirty = dirty.union(paint_line(canvas, fonts, &metrics, &theme, state.padding, line, &cells, on_line));
         }
         state.cells = cells;
-        if state.predict.trusted && !state.predict.pending.is_empty() {
-            let (cell_w, cell_h) = (metrics.cell_w as i32, metrics.cell_h as i32);
-            for &(line, column, ch) in &state.predict.pending {
-                let (x, y) = (state.padding + column as i32 * cell_w, state.padding + line as i32 * cell_h);
-                let area = Rect::new(x, y, cell_w, cell_h);
-                canvas.fill_rect(area, rgb(theme.background));
-                fonts.draw(canvas, ch, GlyphStyle::default(), &metrics, x, y, rgb(theme.foreground), area);
-                canvas.fill_rect(Rect::new(x, y + metrics.underline_y, cell_w, metrics.stroke), rgb(theme.cursor));
-                dirty = dirty.union(area);
-            }
-        }
         if everything {
             Some(canvas.bounds())
         } else if dirty.is_empty() {
@@ -908,8 +1574,52 @@ mod tests {
             Scene::layout(&*self.session, width, height, 1.0, &mut Fonts::new(None));
         }
 
+        fn predictive() -> Self {
+            let fixture = Self::new();
+            fixture.session.set_predictive(true);
+            fixture
+        }
+
+        /// Output from the server, which answers keys a 200 ms round trip after they were typed.
         fn feed(&self, bytes: &[u8]) {
+            self.feed_after(bytes, Duration::from_millis(200));
+        }
+
+        /// Moves the outstanding keys `by` into the past, as if that time had passed.
+        fn pass(&self, by: Duration) {
+            let mut state = self.session.state();
+            for stamp in &mut state.predict.stamps {
+                stamp.1 = stamp.1.checked_sub(by).unwrap_or(stamp.1);
+            }
+            if let Some((_, sent)) = &mut state.predict.barrier {
+                *sent = sent.checked_sub(by).unwrap_or(*sent);
+            }
+        }
+
+        /// Output arriving `lag` after the outstanding keys were typed.
+        fn feed_after(&self, bytes: &[u8], lag: Duration) {
+            self.pass(lag);
             self.session.data(bytes);
+        }
+
+        /// A frame painted once `by` has passed since the outstanding keys were typed.
+        fn paint_after(&self, by: Duration) {
+            self.pass(by);
+            let mut canvas = Canvas::new(800, 400);
+            Scene::paint(&*self.session, &mut canvas, &mut Fonts::new(None), true);
+        }
+
+        /// Line `line` as painted, without the blanks after it.
+        fn drawn(&self, line: usize) -> String {
+            let mut cells = Vec::new();
+            self.session.state().painted_row(line, &mut cells);
+            cells.iter().map(|cell| norm(cell.ch)).collect::<String>().trim_end().to_owned()
+        }
+
+        /// The column the cursor is painted at.
+        fn cursor(&self) -> Option<usize> {
+            let state = self.session.state();
+            state.predict.cursor().map(|(_, column)| column).or_else(|| state.vt.cursor().map(|cursor| cursor.column))
         }
 
         fn key(&self, key: &str, mods: u32) {
@@ -992,21 +1702,646 @@ mod tests {
     }
 
     #[test]
-    fn local_echo_shows_only_once_the_server_has_echoed_and_never_after_enter() {
-        let fixture = Fixture::new();
-        fixture.session.set_predictive(true);
-        let predicted = |fixture: &Fixture| fixture.session.state().predict.pending.len();
-        // Untrusted: recorded to learn from, not drawn.
+    fn local_echo_shows_only_once_the_server_has_echoed_and_never_at_a_password_prompt() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
         fixture.key("a", 0);
-        assert!(!fixture.session.state().predict.trusted);
-        fixture.session.data(b"a");
-        assert!(fixture.session.state().predict.trusted && predicted(&fixture) == 0, "the echo confirmed it");
+        assert_eq!(fixture.drawn(0), "$", "the server has not shown that it echoes yet");
+        fixture.feed(b"a");
         fixture.key("b", 0);
         fixture.key("c", 0);
-        assert_eq!(predicted(&fixture), 2);
+        assert_eq!((fixture.drawn(0).as_str(), fixture.cursor()), ("$ abc", Some(5)));
         fixture.key("Enter", 0);
-        let state = fixture.session.state();
-        assert!(!state.predict.trusted && state.predict.pending.is_empty(), "a new line may be a password prompt");
+        fixture.feed(b"bc\r\nPassword: ");
+        fixture.key("x", 0);
+        assert_eq!(fixture.drawn(1), "Password:");
+    }
+
+    #[test]
+    fn editing_inside_the_line_shows_at_once_and_the_shells_redraw_confirms_it() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("e", 0);
+        fixture.feed(b"e");
+        for key in ["c", "h", "o"] {
+            fixture.key(key, 0);
+        }
+        fixture.feed(b"cho");
+        fixture.key("ArrowLeft", 0);
+        fixture.key("ArrowLeft", 0);
+        assert_eq!(fixture.cursor(), Some(4));
+        fixture.key("X", 0);
+        assert_eq!((fixture.drawn(0).as_str(), fixture.cursor()), ("$ ecXho", Some(5)));
+        // What readline sends: the cursor moves, then the rest of the line redrawn.
+        fixture.feed(b"\x08\x08Xho\x08\x08");
+        fixture.key("Backspace", 0);
+        assert_eq!((fixture.drawn(0).as_str(), fixture.cursor()), ("$ echo", Some(4)));
+        fixture.feed(b"\x08ho \x08\x08\x08");
+        fixture.key("ArrowRight", 0);
+        assert_eq!(fixture.cursor(), Some(5));
+        fixture.feed(b"\x1b[C");
+        fixture.key("s", 0);
+        assert_eq!(fixture.drawn(0), "$ echso", "every guess was confirmed, so the trust stays");
+    }
+
+    #[test]
+    fn edits_move_the_input_but_never_the_right_prompt_after_it() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ \x1b[31G[main]\x1b[3G");
+        fixture.key("l", 0);
+        fixture.feed(b"l");
+        fixture.key("s", 0);
+        fixture.key("ArrowLeft", 0);
+        fixture.key("X", 0);
+        let line = fixture.drawn(0);
+        assert!(line.starts_with("$ lXs ") && line.find("[main]") == Some(30), "{line}");
+    }
+
+    #[test]
+    fn extra_backspaces_at_the_start_of_the_input_leave_the_prompt_alone() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("a", 0);
+        fixture.feed(b"a");
+        for _ in 0..3 {
+            fixture.key("Backspace", 0);
+        }
+        assert_eq!((fixture.drawn(0).as_str(), fixture.cursor()), ("$", Some(2)));
+    }
+
+    #[test]
+    fn at_a_new_prompt_the_first_key_waits_for_its_echo_and_the_rest_show_at_once() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("s", 0);
+        fixture.feed(b"s");
+        fixture.key("l", 0);
+        fixture.key("c", MOD_CTRL);
+        fixture.feed(b"l^C\r\n$ ");
+        fixture.key("p", 0);
+        assert_eq!(fixture.drawn(1), "$", "the new line may be a password prompt");
+        fixture.feed(b"p");
+        fixture.key("w", 0);
+        assert_eq!(fixture.drawn(1), "$ pw");
+    }
+
+    #[test]
+    fn a_key_whose_effect_is_unknown_keeps_what_is_drawn_and_the_keys_after_it_show_once_one_echoes() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("c", 0);
+        fixture.feed(b"c");
+        for key in ["d", " ", "D", "o", "c"] {
+            fixture.key(key, 0);
+        }
+        fixture.key("Tab", 0);
+        assert_eq!(fixture.drawn(0), "$ cd Doc");
+        fixture.feed(b"d Documents/");
+        fixture.key("x", 0);
+        assert_eq!(fixture.drawn(0), "$ cd Documents/");
+        fixture.feed(b"x");
+        fixture.key("y", 0);
+        assert_eq!(fixture.drawn(0), "$ cd Documents/xy");
+    }
+
+    #[test]
+    fn output_no_key_explains_ends_the_trust_before_a_password_prompt_on_the_same_line() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"make\r\n");
+        // Typed ahead while make runs, echoed by the terminal driver.
+        fixture.key("c", 0);
+        fixture.feed(b"c");
+        fixture.key("d", 0);
+        fixture.feed(b"d");
+        fixture.feed(b"[sudo] password for u: ");
+        fixture.key("h", 0);
+        assert_eq!(fixture.drawn(1), "cd[sudo] password for u:");
+    }
+
+    #[test]
+    fn a_masked_password_key_does_not_vouch_for_the_next_ones() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"Password: ");
+        fixture.key("*", 0);
+        fixture.feed(b"*");
+        fixture.key("b", 0);
+        assert_eq!(fixture.drawn(0), "Password: *");
+    }
+
+    #[test]
+    fn a_character_typed_and_erased_in_one_burst_does_not_cost_the_trust() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("a", 0);
+        fixture.feed(b"a");
+        fixture.key("x", 0);
+        fixture.key("Backspace", 0);
+        fixture.feed(b"x\x08 \x08");
+        fixture.paint_after(Duration::from_secs(10));
+        fixture.key("y", 0);
+        assert_eq!(fixture.drawn(0), "$ ay");
+    }
+
+    #[test]
+    fn a_word_typed_and_erased_by_an_unguessed_key_in_one_burst_leaves_the_screen() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("a", 0);
+        fixture.feed(b"a");
+        for key in ["f", "o", "o"] {
+            fixture.key(key, 0);
+        }
+        fixture.key("w", MOD_CTRL);
+        fixture.feed(b"foo\x08\x08\x08   \x08\x08\x08");
+        // Settled once a reply to Ctrl+W is overdue: the one-second retransmission timeout.
+        fixture.paint_after(Duration::from_millis(900));
+        assert_eq!((fixture.drawn(0).as_str(), fixture.cursor()), ("$ a", Some(3)));
+    }
+
+    #[test]
+    fn keys_typed_after_ctrl_w_do_not_delay_settling_the_word_it_erased() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("a", 0);
+        fixture.feed(b"a");
+        for key in ["f", "o", "o"] {
+            fixture.key(key, 0);
+        }
+        fixture.key("w", MOD_CTRL);
+        fixture.pass(Duration::from_millis(1100));
+        for key in ["b", "a", "r"] {
+            fixture.key(key, 0);
+        }
+        fixture.feed_after(b"foo\x08\x08\x08   \x08\x08\x08", Duration::ZERO);
+        assert_eq!(fixture.drawn(0), "$ a");
+    }
+
+    #[test]
+    fn an_echo_late_by_ordinary_jitter_does_not_pass_for_keys_typed_and_erased() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("x", 0);
+        fixture.feed(b"x");
+        fixture.key("a", 0);
+        fixture.key("ArrowLeft", 0);
+        // 550 ms: past a round trip and one variation (300 ms), short of four (600 ms).
+        fixture.paint_after(Duration::from_millis(550));
+        assert!(fixture.drawn(0).starts_with("$ xa"), "{}", fixture.drawn(0));
+    }
+
+    #[test]
+    fn on_a_steady_link_an_echo_a_little_late_does_not_pass_for_keys_typed_and_erased() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        // Echoes at a steady 200 ms wear the round-trip variation down to almost nothing.
+        for _ in 0..17 {
+            fixture.key("x", 0);
+            fixture.feed(b"x");
+        }
+        fixture.key("a", 0);
+        fixture.key("ArrowLeft", 0);
+        fixture.paint_after(Duration::from_millis(215));
+        assert!(fixture.drawn(0).ends_with('a'), "{}", fixture.drawn(0));
+    }
+
+    #[test]
+    fn a_redraw_before_a_reply_is_due_keeps_keys_typed_before_moving_left() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("x", 0);
+        fixture.feed(b"x");
+        fixture.key("a", 0);
+        fixture.key("ArrowLeft", 0);
+        // A right-prompt clock redrawn 50 ms later, long before a's echo can arrive.
+        fixture.feed_after(b"\x1b7\x1b[41G12:00:01\x1b8", Duration::from_millis(50));
+        assert!(fixture.drawn(0).starts_with("$ xa"), "{}", fixture.drawn(0));
+    }
+
+    #[test]
+    fn a_redraw_before_a_reply_to_tab_is_due_keeps_the_keys_typed_before_it() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("x", 0);
+        fixture.feed(b"x");
+        fixture.key("b", 0);
+        fixture.key("Tab", 0);
+        fixture.feed_after(b"\x1b7\x1b[41G12:00:01\x1b8", Duration::from_millis(120));
+        assert!(fixture.drawn(0).starts_with("$ xb"), "{}", fixture.drawn(0));
+    }
+
+    #[test]
+    fn a_word_erased_by_an_unguessed_key_is_not_counted_as_a_wrong_guess() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("a", 0);
+        fixture.feed(b"a");
+        for key in ["f", "o", "o"] {
+            fixture.key(key, 0);
+        }
+        fixture.key("w", MOD_CTRL);
+        fixture.feed(b"foo\x08\x08\x08   \x08\x08\x08");
+        fixture.paint_after(Duration::from_millis(900));
+        // Ctrl+W starts a new group, as in mosh: the next key waits for one echo, then the rest show.
+        fixture.key("x", 0);
+        fixture.feed(b"x");
+        fixture.key("y", 0);
+        assert_eq!(fixture.drawn(0), "$ axy");
+    }
+
+    #[test]
+    fn a_cursor_restoring_redraw_long_after_tab_keeps_the_keys_in_flight() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("l", 0);
+        fixture.key("s", 0);
+        fixture.key("Tab", 0);
+        fixture.feed(b"ls");
+        fixture.feed(b"\x07");
+        fixture.key(" ", 0);
+        fixture.feed(b" ");
+        fixture.key("a", 0);
+        fixture.feed(b"a");
+        fixture.key("b", 0);
+        fixture.key("c", 0);
+        // A right-prompt clock redrawn while b and c are on their way.
+        fixture.feed(b"\x1b7\x1b[41G12:00:01\x1b8");
+        assert!(fixture.drawn(0).starts_with("$ ls abc"), "{}", fixture.drawn(0));
+    }
+
+    #[test]
+    fn keys_typed_after_ctrl_w_are_never_drawn_where_the_erased_word_was() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("a", 0);
+        fixture.feed(b"a");
+        fixture.key(" ", 0);
+        fixture.feed(b" ");
+        fixture.key("l", 0);
+        fixture.key("w", MOD_CTRL);
+        for key in ["s", "s", "h"] {
+            fixture.key(key, 0);
+        }
+        // l echoed and erased, then the first s; the second s arrives next.
+        fixture.feed(b"l\x08 \x08s");
+        fixture.feed(b"s");
+        assert_eq!(fixture.drawn(0), "$ a ss");
+    }
+
+    #[test]
+    fn after_ctrl_l_at_an_empty_prompt_editing_keys_are_still_guessed() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"out\r\nout\r\n$ ");
+        fixture.key("l", MOD_CTRL);
+        fixture.feed(b"\x1b[H\x1b[2J$ ");
+        fixture.key("e", 0);
+        fixture.feed(b"e");
+        fixture.key("c", 0);
+        fixture.feed(b"c");
+        fixture.key("ArrowLeft", 0);
+        fixture.key("X", 0);
+        assert_eq!((fixture.drawn(0).as_str(), fixture.cursor()), ("$ eXc", Some(4)));
+    }
+
+    #[test]
+    fn keys_typed_right_after_ctrl_l_do_not_cost_the_line_its_editing_keys() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"out\r\nout\r\n$ ");
+        fixture.key("l", MOD_CTRL);
+        // Typed before the redraw arrives.
+        fixture.key("e", 0);
+        fixture.key("c", 0);
+        fixture.feed(b"\x1b[H\x1b[2J$ ec");
+        fixture.key("x", 0);
+        fixture.feed(b"x");
+        fixture.key("ArrowLeft", 0);
+        fixture.key("ArrowLeft", 0);
+        fixture.key("X", 0);
+        assert_eq!((fixture.drawn(0).as_str(), fixture.cursor()), ("$ eXcx", Some(4)));
+    }
+
+    #[test]
+    fn a_redraw_ahead_of_the_echoes_of_keys_typed_after_ctrl_l_does_not_cut_the_input_short() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"out\r\nout\r\n$ ");
+        fixture.key("l", MOD_CTRL);
+        fixture.key("s", 0);
+        // The redraw arrives before the echo of the s typed ahead.
+        fixture.feed(b"\x1b[H\x1b[2J$ ");
+        fixture.key("s", 0);
+        fixture.feed(b"ss");
+        fixture.key("ArrowLeft", 0);
+        fixture.key("X", 0);
+        fixture.feed(b"\x08Xs\x08");
+        fixture.key("ArrowLeft", 0);
+        fixture.key("Y", 0);
+        let line = fixture.drawn(0);
+        assert!(line == "$ sXs" || line == "$ sYXs", "the shell has `$ sYXs`; drawn {line}");
+    }
+
+    #[test]
+    fn a_wide_character_typed_after_ctrl_l_does_not_cut_the_input_short() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"out\r\nout\r\n$ ");
+        fixture.key("l", MOD_CTRL);
+        fixture.key("あ", 0);
+        fixture.key("b", 0);
+        // The redraw arrives with only the wide character echoed.
+        fixture.feed("\x1b[H\x1b[2J$ あ".as_bytes());
+        fixture.key("b", 0);
+        fixture.feed(b"bb");
+        fixture.key("ArrowLeft", 0);
+        fixture.key("X", 0);
+        fixture.feed(b"\x08Xb\x08");
+        fixture.key("ArrowLeft", 0);
+        fixture.key("Y", 0);
+        let line = fixture.drawn(0);
+        assert!(line == "$ あ bXb" || line == "$ あ bYXb", "the shell has `$ あbYXb`; drawn {line}");
+    }
+
+    #[test]
+    fn a_closing_quote_an_autopair_plugin_adds_is_not_left_out_of_the_input() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("e", 0);
+        fixture.feed(b"e");
+        fixture.key("\"", 0);
+        // zsh-autopair draws both quotes and steps back between them.
+        fixture.feed(b"\"\"\x08");
+        fixture.key("a", 0);
+        fixture.feed(b"a\"\x08");
+        fixture.key("ArrowLeft", 0);
+        fixture.key("X", 0);
+        let line = fixture.drawn(0);
+        assert!(line == "$ e\"a\"" || line == "$ e\"Xa\"", "the shell has `$ e\"Xa\"`; drawn {line}");
+    }
+
+    #[test]
+    fn typing_between_the_halves_an_autopair_plugin_drew_shows_at_once() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("e", 0);
+        fixture.feed(b"e");
+        fixture.key("\"", 0);
+        fixture.feed(b"\"\"\x08");
+        fixture.key("a", 0);
+        fixture.key("b", 0);
+        assert_eq!((fixture.drawn(0).as_str(), fixture.cursor()), ("$ e\"ab\"", Some(6)));
+    }
+
+    #[test]
+    fn typing_over_a_suggestion_still_shows_at_once() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("e", 0);
+        fixture.feed(b"e");
+        fixture.key("g", 0);
+        // fish echoes g and draws a grey suggestion after it, then steps back.
+        fixture.feed(b"g\x1b[90mit status\x1b[0m\x1b[9D");
+        fixture.key("i", 0);
+        fixture.key("t", 0);
+        assert_eq!(fixture.cursor(), Some(6));
+    }
+
+    #[test]
+    fn a_space_inside_a_recalled_command_is_not_taken_for_its_end() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("ArrowUp", 0);
+        fixture.feed(b"git commit");
+        fixture.key("!", 0);
+        fixture.feed(b"!");
+        for _ in 0..8 {
+            fixture.key("ArrowLeft", 0);
+        }
+        fixture.key("X", 0);
+        assert_eq!(fixture.drawn(0), "$ git commit!", "bash shifts `commit` right; overwriting the space would draw gitXcommit");
+    }
+
+    #[test]
+    fn a_link_slower_than_the_first_timeout_still_gets_measured() {
+        let mut predict = Predict::new();
+        predict.expire();
+        // RFC 6298 §5.5: the timeout doubles when it expires.
+        assert_eq!(predict.timeout(), Duration::from_secs(2));
+        predict.sample(Duration::from_millis(1500));
+        assert_eq!(predict.timeout(), Duration::from_millis(4500));
+    }
+
+    #[test]
+    fn guesses_are_drawn_from_the_round_trips_mosh_draws_them_at() {
+        // mosh holds 30 ms (on) and 20 ms (off) against half the smoothed round trip.
+        let mut predict = Predict::new();
+        predict.confirmed = predict.group;
+        predict.sample(Duration::from_millis(50));
+        assert!(predict.shows(predict.group), "50 ms is within the hysteresis band: still drawn");
+        let mut predict = Predict::new();
+        predict.confirmed = predict.group;
+        predict.sample(Duration::from_millis(40));
+        assert!(!predict.shows(predict.group), "40 ms is at mosh's low mark");
+    }
+
+    #[test]
+    fn on_a_fast_link_guesses_are_not_drawn() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("a", 0);
+        // Echoed at once: the round trip is under mosh's 20 ms mark.
+        fixture.session.data(b"a");
+        fixture.key("b", 0);
+        assert_eq!(fixture.drawn(0), "$ a");
+    }
+
+    #[test]
+    fn trust_ends_when_the_server_moves_on_to_another_prompt_without_enter() {
+        let fixture = Fixture::predictive();
+        let last = fixture.session.state().vt.size().1 - 1;
+        fixture.feed("\r\n".repeat(last).as_bytes());
+        fixture.feed(b"$ ");
+        fixture.key("m", 0);
+        fixture.feed(b"m");
+        // Typed ahead while a command ran; it then asks for a password on the same screen row.
+        fixture.feed(b"\r\nu@host's password: ");
+        fixture.key("x", 0);
+        assert_eq!(fixture.drawn(last), "u@host's password:");
+    }
+
+    #[test]
+    fn keys_echoed_before_any_prompt_do_not_vouch_for_a_password_prompt_that_follows() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ make\r\n");
+        // Typed ahead at the start of an output line, echoed by the terminal driver.
+        fixture.key("m", 0);
+        fixture.feed(b"m");
+        fixture.feed(b"\r\nu@host's password: ");
+        fixture.key("x", 0);
+        assert_eq!(fixture.drawn(2), "u@host's password:");
+    }
+
+    #[test]
+    fn a_word_erased_by_a_key_that_is_not_guessed_leaves_the_screen_when_the_server_answers() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("f", 0);
+        fixture.feed(b"f");
+        fixture.key("o", 0);
+        fixture.key("o", 0);
+        fixture.key("w", MOD_CTRL);
+        assert_eq!(fixture.drawn(0), "$ foo");
+        fixture.feed(b"\x08   \x08\x08\x08");
+        assert_eq!((fixture.drawn(0).as_str(), fixture.cursor()), ("$", Some(2)));
+    }
+
+    #[test]
+    fn the_echo_of_earlier_keys_does_not_end_the_wait_for_a_key_that_was_not_guessed() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("c", 0);
+        fixture.feed(b"c");
+        for key in ["d", " ", "D", "o", "c"] {
+            fixture.key(key, 0);
+        }
+        fixture.key("Tab", 0);
+        fixture.feed(b"d");
+        fixture.key("x", 0);
+        assert_eq!(fixture.drawn(0), "$ cd Doc", "x is not guessed at the column the server's cursor lags at");
+    }
+
+    #[test]
+    fn after_ctrl_u_on_an_empty_input_editing_keys_still_show_at_once() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("a", 0);
+        fixture.feed(b"a");
+        fixture.key("Backspace", 0);
+        fixture.feed(b"\x08 \x08");
+        fixture.key("u", MOD_CTRL);
+        fixture.key("l", 0);
+        fixture.feed(b"l");
+        fixture.key("Backspace", 0);
+        assert_eq!((fixture.drawn(0).as_str(), fixture.cursor()), ("$", Some(2)));
+    }
+
+    #[test]
+    fn keys_typed_during_a_slow_command_are_not_taken_for_the_next_prompt() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("l", 0);
+        fixture.feed(b"l");
+        fixture.key("Enter", 0);
+        fixture.feed(b"\r\n");
+        fixture.key("c", 0);
+        fixture.key("d", 0);
+        fixture.feed(b"cd\r$ cd");
+        fixture.key("x", 0);
+        fixture.feed(b"x");
+        fixture.key("ArrowLeft", 0);
+        fixture.key("ArrowLeft", 0);
+        fixture.key("z", 0);
+        assert_eq!(fixture.drawn(1), "$ cdx", "z goes at column 3 in the shell, not after the keys typed ahead");
+    }
+
+    #[test]
+    fn keys_typed_before_the_next_prompt_is_drawn_are_not_taken_for_the_prompt() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("l", 0);
+        fixture.feed(b"l");
+        fixture.key("Enter", 0);
+        fixture.key("c", 0);
+        fixture.key("d", 0);
+        fixture.feed(b"\r\n$ cd");
+        fixture.key("x", 0);
+        fixture.feed(b"x");
+        fixture.key("ArrowLeft", 0);
+        fixture.key("ArrowLeft", 0);
+        fixture.key("z", 0);
+        assert_eq!(fixture.drawn(1), "$ cdx", "z goes at column 3 in the shell, not after the keys typed ahead");
+    }
+
+    #[test]
+    fn a_character_typed_and_erased_does_not_come_back_while_the_echo_catches_up() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("x", 0);
+        fixture.feed(b"x");
+        fixture.key("a", 0);
+        fixture.key("b", 0);
+        fixture.key("Backspace", 0);
+        fixture.feed(b"a");
+        assert_eq!(fixture.drawn(0), "$ xa");
+        fixture.feed(b"b");
+        assert_eq!((fixture.drawn(0).as_str(), fixture.cursor()), ("$ xa", Some(4)));
+    }
+
+    #[test]
+    fn altgr_characters_show_at_once() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("a", 0);
+        fixture.feed(b"a");
+        fixture.key("@", MOD_CTRL | MOD_ALT);
+        assert_eq!(fixture.drawn(0), "$ a@");
+    }
+
+    #[test]
+    fn after_escape_keys_are_not_shown_until_the_shell_echoes_again() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("a", 0);
+        fixture.feed(b"a");
+        fixture.key("Escape", 0);
+        fixture.feed(b"\x08");
+        fixture.key("x", 0);
+        assert_eq!(fixture.drawn(0), "$ a", "in vi command mode x deletes instead of typing");
+    }
+
+    #[test]
+    fn shrinking_the_window_while_editing_inside_a_long_line_does_not_crash() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        for _ in 0..60 {
+            fixture.key("a", 0);
+            fixture.feed(b"a");
+        }
+        for _ in 0..55 {
+            fixture.key("ArrowLeft", 0);
+        }
+        fixture.feed(b"\x1b[55D");
+        fixture.layout(250, 400);
+        fixture.key("Backspace", 0);
+        fixture.key("ArrowRight", 0);
+        fixture.key("x", 0);
+    }
+
+    #[test]
+    fn pasted_text_shows_at_once() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("l", 0);
+        fixture.feed(b"l");
+        fixture.session.text("s -la");
+        assert_eq!((fixture.drawn(0).as_str(), fixture.cursor()), ("$ ls -la", Some(8)));
+    }
+
+    #[test]
+    fn a_guess_the_server_contradicts_leaves_the_screen() {
+        let fixture = Fixture::predictive();
+        fixture.feed(b"$ ");
+        fixture.key("a", 0);
+        fixture.feed(b"a");
+        fixture.key("j", 0);
+        fixture.key("j", 0);
+        fixture.feed(b"\x1b[2D");
+        assert_eq!((fixture.drawn(0).as_str(), fixture.cursor()), ("$ a", Some(1)));
+    }
+
+    #[test]
+    fn guesses_wait_as_long_as_a_slow_link_needs_before_being_given_up() {
+        let mut predict = Predict::default();
+        assert_eq!(predict.timeout(), Duration::from_secs(1));
+        // RFC 6298 on the first sample R: SRTT = R, RTTVAR = R/2, RTO = SRTT + 4·RTTVAR.
+        predict.sample(Duration::from_millis(1500));
+        assert_eq!(predict.timeout(), Duration::from_millis(4500));
     }
 
     #[test]

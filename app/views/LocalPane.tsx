@@ -1,11 +1,13 @@
 import { Column, Modal, Pressable, Row, Scroll, Text, type Style } from "@tarve/core";
 import { homedir } from "node:os";
-import { openLocalFile, refresh, revealLocal, uploadFiles, type FilesInfo, type RemoteEntry } from "../state/store";
+import { openLocalFile, refresh, revealLocal, ui, uploadFiles, type FilesInfo, type RemoteEntry } from "../state/store";
+import { folderHistory, forgetFolder, frequentFolders } from "../state/folderHistory";
+import { HistoryList, nextPick, pressedInside } from "./FolderHistory";
 import { differences, dismissSyncBlock, downloadInto, joinLocal, localDrag, localParent, localState, moveAlone, navigateLocal, noteArrivals, relistLocal, resolveLocal, syncBlock, toggleCompare, toggleLocalHidden, toggleSync, WINDOWS_PATHS, type Difference, type LocalState, type SortKey } from "../state/local";
 import { Glyph } from "../ui/icons";
 import { Action, Hint, IconAction, TextField, dialogWidth, mono } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
-import { plural, t } from "../i18n";
+import { compareNames, plural, t } from "../i18n";
 import { copyText, draggedEntries, dropHighlight, heldModifiers, openMenu, size, when, type MenuEntry } from "./Files";
 
 const DOUBLE_CLICK_MS = 450;
@@ -21,7 +23,7 @@ export function differenceStyle(difference: Difference | undefined): Style {
 export function shownLocal(state: LocalState): RemoteEntry[] {
   const { key, desc } = state.sort;
   const order = (a: RemoteEntry, b: RemoteEntry) =>
-    key === "size" ? a.size - b.size : key === "modified" ? a.modified - b.modified : a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    key === "size" ? a.size - b.size : key === "modified" ? a.modified - b.modified : compareNames(a.name, b.name);
   return state.entries
     .filter(entry => !(state.hideHidden && entry.name.startsWith(".")))
     .sort((a, b) => Number(b.directory) - Number(a.directory) || (desc ? -order(a, b) : order(a, b)));
@@ -178,6 +180,55 @@ function Legend({ difference, label }: { difference: Difference; label: string }
   );
 }
 
+const localFieldId = (files: FilesInfo) => `local-path-${files.id}`;
+const localHistoryId = (files: FilesInfo) => `local-history-${files.id}`;
+
+/** The history the pressed local path field offers: all of it until something is typed, then what holds it. */
+function localHistory(files: FilesInfo): string[] {
+  const state = localState(files);
+  return state.editing ? frequentFolders(folderHistory.local, state.typed ?? "", state.path) : [];
+}
+
+function closeLocalHistory(state: LocalState): void {
+  state.editing = false;
+  state.pick = undefined;
+}
+
+/** Goes to a typed or picked local path: absolute, or from the folder shown. */
+function goLocal(files: FilesInfo, typed: string): void {
+  const state = localState(files);
+  closeLocalHistory(state);
+  void navigateLocal(files, resolveLocal(state.path, typed) ?? typed);
+}
+
+/** A press anywhere (raw pointer event, from main.tsx): the local path field opens its history, a press elsewhere closes it. */
+export function pressLocalPath(id: string | null): void {
+  const files = ui.tabs.find(tab => tab.id === ui.active)?.files;
+  if (!files) return;
+  const state = localState(files);
+  if (id === localFieldId(files)) {
+    if (!state.editing) {
+      state.editing = true;
+      refresh();
+    }
+  } else if (state.editing && !pressedInside(id, localFieldId(files), localHistoryId(files))) {
+    closeLocalHistory(state);
+    refresh();
+  }
+}
+
+/** The arrows in the local path field (raw key event, from main.tsx) move through its history; Enter then goes to the one picked. True when used. */
+export function localPathKey(event: { key: string; id: string | null }): boolean {
+  const files = ui.tabs.find(tab => tab.files && localFieldId(tab.files) === event.id)?.files;
+  if (!files) return false;
+  const state = localState(files);
+  const pick = nextPick(event.key, state.pick, localHistory(files).length);
+  if (pick === undefined) return false;
+  state.pick = pick;
+  refresh();
+  return true;
+}
+
 /** The local folder beside the remote list, FileZilla-style: rows drag across to upload, remote rows dropped here download. */
 export function LocalPane({ files }: { files: FilesInfo }) {
   const state = localState(files);
@@ -200,15 +251,18 @@ export function LocalPane({ files }: { files: FilesInfo }) {
           <IconAction icon="up" label={t("Up one local folder")} onClick={() => goUp(files)} />
         </Row>
         {WINDOWS_PATHS ? <IconAction icon="hardDrive" label={t("Drives")} color={state.path === "" ? color.accent : undefined} onClick={() => void navigateLocal(files, "")} /> : null}
-        <TextField
-          id={`local-path-${files.id}`}
-          value={state.typed ?? state.path}
-          placeholder={WINDOWS_PATHS ? t("Drives") : "/"}
-          onChange={value => { state.typed = value; }}
-          onSubmit={value => void navigateLocal(files, resolveLocal(state.path, value) ?? value)}
-          onEscape={() => { state.typed = undefined; refresh(); }}
-          style={{ flex: 1, minWidth: 0, height: 32, ...mono, fontSize: 12.5 }}
-        />
+        <Row flex={1} style={{ position: "relative", minWidth: 0, height: 32 }}>
+          <TextField
+            id={localFieldId(files)}
+            value={state.typed ?? state.path}
+            placeholder={WINDOWS_PATHS ? t("Drives") : "/"}
+            onChange={value => { state.typed = value; state.editing = true; state.pick = undefined; }}
+            onSubmit={value => goLocal(files, (state.pick !== undefined ? localHistory(files)[state.pick] : undefined) ?? value)}
+            onEscape={() => { state.typed = undefined; closeLocalHistory(state); refresh(); }}
+            style={{ flex: 1, minWidth: 0, height: 32, ...mono, fontSize: 12.5 }}
+          />
+          <HistoryList id={localHistoryId(files)} folders={localHistory(files)} pick={state.pick} onGo={path => goLocal(files, path)} onForget={path => void forgetFolder("local", path)} />
+        </Row>
         <IconAction icon="refresh" label={t("Refresh local files")} onClick={() => relistLocal(files)} />
         <IconAction icon="eye" label={state.hideHidden ? t("Show hidden files") : t("Hide hidden files")} color={state.hideHidden ? undefined : color.accent} onClick={() => toggleLocalHidden(files)} />
         <IconAction icon="compare" label={state.compare ? t("Stop comparing folders") : t("Compare folders")} color={state.compare ? color.accent : undefined} onClick={() => toggleCompare(files)} />

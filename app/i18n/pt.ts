@@ -753,6 +753,8 @@ export const pt = {
   "This device's default": "Padrão deste dispositivo",
   "Where the local pane of the file browser opens for this host.": "Onde o painel local do navegador de arquivos abre para este host.",
   "Go to {path}": "Ir para {path}",
+  "Frequent folders": "Pastas frequentes",
+  "Remove {path} from the history": "Remover {path} do histórico",
   "Remove the bookmark {path}": "Remover o favorito {path}",
   "Bookmarks": "Favoritos",
   "This folder is bookmarked": "Esta pasta está nos favoritos",

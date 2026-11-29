@@ -29,7 +29,7 @@ const realChildProcess = { ...(await import("node:child_process")) };
 mock.module("../core/plugin", () => ({ ...realPlugin, core: () => fake }));
 mock.module("node:child_process", () => ({ ...realChildProcess, spawn }));
 
-const { answerEdit, closeTab, editPrompts, editRemote, listen, ui } = await import("./store");
+const { answerEdit, browse, closeTab, editPrompts, editRemote, listen, renameEntry, ui } = await import("./store");
 
 const settle = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 const sent = (op: string) => calls.filter(call => call.op === op);
@@ -165,5 +165,30 @@ describe("files opened in the editor", () => {
     changed(second);
     answerEdit(editPrompts[0]!, "upload");
     expect(sent("sftp.upload").map(call => call.id)).toEqual([one.files.id, two.files.id]);
+  });
+});
+
+describe("feedback while the server answers", () => {
+  test("the folder being opened and the requests in flight show until the server replies", async () => {
+    const { files } = openTab();
+    const opening = browse(files, "/srv/slow");
+    expect(files.target).toBe("/srv/slow");
+    expect(files.pending).toBe(1);
+    reply(sent("sftp.list").at(-1)!.request, true, { value: [] });
+    await opening;
+    expect([files.path, files.target, files.pending]).toEqual(["/srv/slow", undefined, 0]);
+
+    const renaming = renameEntry(files, { name: "a", directory: false, size: 0, modified: 0 }, "b");
+    expect(files.pending).toBe(1);
+    reply(sent("sftp.rename").at(-1)!.request, false, { error: "denied" });
+    await renaming;
+    expect(files.pending).toBe(0);
+  });
+
+  test("a transfer shows its progress in its panel, not as a request in flight", async () => {
+    const { files } = openTab();
+    await edited(files);
+    expect(sent("sftp.download").length).toBe(1);
+    expect(files.pending ?? 0).toBe(0);
   });
 });

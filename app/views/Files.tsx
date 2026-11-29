@@ -3,7 +3,7 @@ import { answerConflict, browse, cancelAll, cancelTransfer, chmodEntries, clearT
 import { Glyph, type IconId } from "../ui/icons";
 import { compact, dialogWidth, touch, Action, ANDROID, Hint, IconAction, Label, TextField, mono } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
-import { locale, plural, t } from "../i18n";
+import { compareNames, locale, plural, t } from "../i18n";
 import { hiddenByFilters, nameHider } from "../state/filters";
 import { BookmarksButton, bookmarksOpen } from "./Bookmarks";
 import { SftpLog, toggleLog } from "./SftpLog";
@@ -11,6 +11,8 @@ import { EditedFileDialog } from "./EditedFile";
 import { differences, downloadInto, localDrag, localState, makeFolderAndOpen, navigateRemote, paneShown, syncBlock, toggleLocalPane } from "../state/local";
 import { differenceStyle, LocalOverlays, LocalPane } from "./LocalPane";
 import { closeSearch, openSearch, RemoteSearchDialog, searchOpen } from "./RemoteSearch";
+import { folderHistory, forgetFolder, frequentFolders } from "../state/folderHistory";
+import { HistoryList, nextPick, pressedInside } from "./FolderHistory";
 
 type SortKey = "name" | "size" | "modified" | "type" | "permissions" | "owner";
 type TransferFilter = "all" | "active" | "failed" | "done";
@@ -26,6 +28,8 @@ interface Draft {
   path?: string;
   pressed?: boolean;
   epoch?: number;
+  /** The history folder the arrows picked under the path field. */
+  pick?: number;
   /** The quick filter's text; undefined while its field is hidden. */
   filter?: string;
   sort: { key: SortKey; desc: boolean };
@@ -69,9 +73,9 @@ export function visibleEntries(files: FilesInfo): RemoteEntry[] {
 
 /** How a column sorts, ascending; ties go by name. */
 export function entryOrder(key: SortKey): (a: RemoteEntry, b: RemoteEntry) => number {
-  const byName = (a: RemoteEntry, b: RemoteEntry) => a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  const byName = (a: RemoteEntry, b: RemoteEntry) => compareNames(a.name, b.name);
   const by = <T,>(value: (entry: RemoteEntry) => T, compare: (x: T, y: T) => number) => (a: RemoteEntry, b: RemoteEntry) => compare(value(a), value(b)) || byName(a, b);
-  const text = (x: string, y: string) => x.localeCompare(y);
+  const text = compareNames;
   const number = (x: number, y: number) => x - y;
   switch (key) {
     case "size": return by(entry => entry.size, number);
@@ -119,6 +123,7 @@ function selectOnly(files: FilesInfo, name: string): void {
 }
 
 function openEntry(files: FilesInfo, entry: RemoteEntry): void {
+  if (files.loading) return;
   if (entry.directory) void navigateRemote(files, joinPath(files.path, entry.name));
   // Beside the local pane a file goes into the local folder shown, as in FileZilla.
   else if (paneShown(files) && localState(files).path) void downloadInto(files, [entry], localState(files).path);
@@ -205,6 +210,7 @@ async function pickUploadFolder(files: FilesInfo) {
 function goTo(files: FilesInfo, typed: string): void {
   draft(files).path = undefined;
   draft(files).pressed = false;
+  draft(files).pick = undefined;
   const path = typed.trim();
   if (!path) return;
   const absolute = resolvePath(files, path);
@@ -216,7 +222,31 @@ function goTo(files: FilesInfo, typed: string): void {
 function editPath(files: FilesInfo): void {
   draft(files).path = files.path;
   draft(files).pressed = false;
+  draft(files).pick = undefined;
   refresh();
+}
+
+/** The history the edited path field offers: all of it until something is typed, then what holds it. */
+function historyFolders(files: FilesInfo): string[] {
+  const typed = draft(files).path;
+  return typed === undefined ? [] : frequentFolders(folderHistory.remote, typed === files.path ? "" : typed, files.path);
+}
+
+/** The arrows in a path field (raw key event, from main.tsx) move through its history; Enter then goes to the one picked. True when used. */
+export function pathKey(event: { key: string; id: string | null }): boolean {
+  const files = ui.tabs.find(tab => tab.files && pathFieldId(tab.files) === event.id)?.files;
+  if (!files) return false;
+  const pick = nextPick(event.key, draft(files).pick, historyFolders(files).length);
+  if (pick === undefined) return false;
+  draft(files).pick = pick;
+  refresh();
+  return true;
+}
+
+/** A press anywhere (raw pointer event, from main.tsx): outside the shown path field and its history, it puts the crumbs back. */
+export function pressOutsidePath(id: string | null): void {
+  const files = ui.tabs.find(tab => tab.id === ui.active)?.files;
+  if (files && !pressedInside(id, pathFieldId(files), historyId(files))) cancelPath(files);
 }
 
 /**
@@ -243,6 +273,7 @@ export function cancelPath(files: FilesInfo): boolean {
   if (draft(files).path === undefined) return false;
   draft(files).path = undefined;
   draft(files).pressed = false;
+  draft(files).pick = undefined;
   refresh();
   return true;
 }
@@ -254,13 +285,15 @@ export function cancelPath(files: FilesInfo): boolean {
 function PathBar({ files }: { files: FilesInfo }) {
   const state = draft(files);
   const editing = state.path !== undefined;
+  const busy = (files.pending ?? 0) > 0;
   return (
     <Row flex={1} style={{ position: "relative", minWidth: 0, height: 32 }}>
       <TextField
         key={`path-${state.epoch ?? 0}`}
         id={pathFieldId(files)}
         value={editing ? state.path! : files.path}
-        placeholder="/path/to/folder"
+        // Only while editing: behind the crumbs it would flash while the first folder loads.
+        placeholder={editing ? "/path/to/folder" : undefined}
         onChange={value => {
           // Escape empties the field after it put the crumbs back: a new field shows the path again.
           // The live state, not this render's: the change can reach a handler from before the Escape.
@@ -271,8 +304,9 @@ function PathBar({ files }: { files: FilesInfo }) {
           }
           state.path = value;
           state.pressed = true;
+          state.pick = undefined;
         }}
-        onSubmit={value => goTo(files, value)}
+        onSubmit={value => goTo(files, (state.pick !== undefined ? historyFolders(files)[state.pick] : undefined) ?? value)}
         style={{
           flex: 1,
           minWidth: 0,
@@ -284,19 +318,31 @@ function PathBar({ files }: { files: FilesInfo }) {
           ...(editing ? {} : { foreground: "transparent", caretColor: "transparent", background: "transparent", borderColor: "transparent", hover: { background: color.hover, borderColor: color.line } }),
         }}
       />
-      {editing ? null : (
-        <Row style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, align: "center", padding: { left: 11, right: 11 }, pointerEvents: "none", minWidth: 0 }}>
+      {editing ? <FolderHistory files={files} /> : (
+        <Row style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, align: "center", padding: { left: 11, right: busy ? 34 : 11 }, pointerEvents: "none", minWidth: 0 }}>
           <Crumbs files={files} />
         </Row>
       )}
+      {busy && !editing ? (
+        <Row style={{ position: "absolute", right: 10, top: 0, bottom: 0, align: "center", pointerEvents: "none" }}>
+          <Row style={{ width: 15, height: 15, spin: 800 }}><Glyph name="loader" size={15} color={color.accent} strokeWidth={2.25} /></Row>
+        </Row>
+      ) : null}
     </Row>
   );
 }
 
+/** Under the path field while it is edited: the most opened remote folders of any host. */
+function FolderHistory({ files }: { files: FilesInfo }) {
+  return <HistoryList id={historyId(files)} folders={historyFolders(files)} pick={draft(files).pick} onGo={path => goTo(files, path)} onForget={path => void forgetFolder("remote", path)} />;
+}
+
 const pathFieldId = (files: FilesInfo) => `files-path-${files.id}`;
+const historyId = (files: FilesInfo) => `files-history-${files.id}`;
 
 function Crumbs({ files }: { files: FilesInfo }) {
-  const all = files.path.split("/").filter(Boolean);
+  // The folder being opened shows at once, so a click on a slow server is seen to have landed.
+  const all = (files.target ?? files.path).split("/").filter(Boolean);
   // A phone shows the last two folders; "…" stands for the rest.
   const hidden = compact() ? Math.max(0, all.length - 2) : 0;
   const parts = all.slice(hidden);
@@ -607,7 +653,8 @@ export function Files({ files }: { files: FilesInfo }) {
           style={{ minHeight: 0, margin: 4, cursor: "default", radius: radius.control, borderWidth: 1, borderColor: listOver ? color.accent : "transparent", background: listOver ? color.accentSoft : "transparent" }}
         >
           <Scroll flex={1}>
-            <Column gap={1} style={{ padding: { left: 4, right: 4, bottom: 16 }, opacity: files.loading ? 0.6 : 1 }}>
+            {/* While a folder loads its rows are stale: they take no clicks, drags nor hover. */}
+            <Column gap={1} style={{ padding: { left: 4, right: 4, bottom: 16 }, opacity: files.loading ? 0.6 : 1, pointerEvents: files.loading ? "none" : "auto" }}>
               {shown.map((entry, index) => <EntryRow key={entry.name} files={files} entry={entry} index={index} />)}
               {shown.length === 0 && !files.loading ? <Row style={{ padding: 16 }}><Text size={13} color={color.faint}>{files.entries.length ? t("Nothing matches the filter.") : t("This folder is empty.")}</Text></Row> : null}
             </Column>
@@ -854,7 +901,7 @@ export function filesKey(event: { key: string; id: string | null; ctrlKey: boole
       if (chosen.length === 1) startRename(files, chosen[0]!);
       return true;
     case "backspace":
-      void navigateRemote(files, parentPath(files.path));
+      if (!files.loading) void navigateRemote(files, parentPath(files.path));
       return true;
     case "escape":
       state.selection = new Set();

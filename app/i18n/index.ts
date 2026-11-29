@@ -44,6 +44,29 @@ export function locale(): string {
   return current;
 }
 
+/**
+ * Orders names as people read them: numbers by value ("Server 2" before "Server 18"), case aside.
+ * By hand, not `localeCompare`'s `numeric` option: txiki.js (QuickJS), the built app's runtime,
+ * ignores its options.
+ */
+export function compareNames(a: string, b: string): number {
+  // Split on a captured group: even chunks are text, odd ones digits.
+  const x = a.toLowerCase().split(/(\d+)/);
+  const y = b.toLowerCase().split(/(\d+)/);
+  for (let index = 0; index < Math.min(x.length, y.length); index++) {
+    const p = x[index]!;
+    const q = y[index]!;
+    if (p === q) continue;
+    if (index % 2 === 0) return p.localeCompare(q);
+    // Digits by value without Number(): a longer run without leading zeros is larger, as is the
+    // greater of two runs of one length; on equal values fewer leading zeros come first.
+    const m = p.replace(/^0+/, "");
+    const n = q.replace(/^0+/, "");
+    return m.length - n.length || (m < n ? -1 : m > n ? 1 : p.length - q.length);
+  }
+  return x.length - y.length;
+}
+
 /** The text of `key` in the current language, with each `{name}` replaced by `params.name`. */
 export function t(key: Key, params?: Params): string {
   const text = tables[current][key] ?? key;

@@ -49,7 +49,7 @@ import { Unlock } from "./Unlock";
 import { Settings } from "./Settings";
 import { Audit, AuditButton } from "./Audit";
 import { Forwards } from "./Forwards";
-import { t } from "../i18n";
+import { compareNames, t } from "../i18n";
 
 /** The keys of an action as `shortcut()` in main.tsx reads them here, from the configured bindings; none where they cannot fire. */
 export function chord(action: ShortcutAction): string | undefined {
@@ -269,7 +269,7 @@ function NewTabMenu({ id }: { id: string }) {
   const filtered = hosts.length > 6;
   const shown = hosts
     .filter(host => hostMatches(host, filtered ? newMenuQuery.trim() : ""))
-    .sort((a, b) => (b.data.lastConnected ?? 0) - (a.data.lastConnected ?? 0) || a.data.name.localeCompare(b.data.name));
+    .sort((a, b) => (b.data.lastConnected ?? 0) - (a.data.lastConnected ?? 0) || compareNames(a.data.name, b.data.name));
   return (
     <Flyout
       id={id}
