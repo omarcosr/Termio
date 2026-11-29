@@ -6,11 +6,16 @@ import { core } from "../core/plugin";
 import { setPalette } from "../ui/tokens";
 import { plural, setLanguage, t, type Key, type LanguageChoice } from "../i18n";
 import type { Message } from "../i18n/messages";
+import { loadNameFilters } from "./filters";
+import { loadCommandUse } from "./commands";
+import { loadShortcuts } from "./shortcuts";
+import { openStartFolder } from "./folders";
+import { appendLog, logLine, type SftpLogLine } from "./sftpLog";
 import { keepAlive, openExternal, secureStore, toast as showToast, type KeepAlive, clipboard, store } from "@tarve/core";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 export interface VaultRecord<T = Record<string, unknown>> {
   id: string;
@@ -37,6 +42,12 @@ export interface HostData {
   hasPassword?: boolean;
     /** Sign in with the keys the running ssh-agent holds, like ssh itself does. */
       useAgent?: boolean;
+  /** Remote folders bookmarked in the file browser, in the order added. */
+  bookmarks?: string[];
+  /** The remote folder the file browser opens in (absolute, or from ~); empty for the home folder. */
+  remoteFolder?: string;
+  /** The local pane's starting folder; empty for the device's default. Read it with localStartFolder. */
+  localFolder?: string;
 }
 
 export interface KeyData {
@@ -84,6 +95,15 @@ export interface RemoteEntry {
   modified: number;
   /** Permission bits (`0o755`); 0 when the server does not report them. */
   mode?: number;
+  /**
+   * Where a symbolic link points ("" when unreadable); unset or null for anything else. A link's
+   * `directory`, `size`, `modified` and `mode` are those of what it points to, which is also
+   * what a `chmod` of the link changes.
+   */
+  link?: string | null;
+  /** Owner and group: names when the server gives them, else the numeric ids. */
+  owner?: string;
+  group?: string;
 }
 
 export interface Transfer {
@@ -96,7 +116,9 @@ export interface Transfer {
   done: number;
   state: "queued" | "running" | "done" | "error" | "cancelled";
   message?: string;
-  /** Both ends, kept to run it again; `offset` resumes an upload. */
+  /** Queued in an earlier session or a closed browser: it waits until resumed, while new transfers run. */
+  held?: boolean;
+  /** Both ends, kept to run it again; `offset` resumes it after the bytes the target already has. */
   args: { remote: string; local: string; offset?: number };
   /** When it started and ended (ms), for its speed and time. */
   started?: number;
@@ -123,6 +145,9 @@ export interface FilesInfo {
   paused?: boolean;
   /** Names starting with a dot are left out of the list. */
   hideHidden?: boolean;
+  /** The protocol log, oldest first, and whether its panel is shown. */
+  log?: SftpLogLine[];
+  logOpen?: boolean;
 }
 
 /** A tab: terminal panes side by side (or stacked), or a file browser. */
@@ -216,7 +241,7 @@ export const ui = store({
   fingerprint: false,
   /** Where downloads go and what opens a file to edit. */
   transferSettings: { download: "ask", folder: "", editor: "" } as TransferSettings,
-  /** An upload whose file already exists in the folder: the dialog asks what to do. */
+  /** An upload or download whose file already exists at the target: the dialog asks what to do. */
   uploadConflict: undefined as UploadConflict | undefined,
 });
 
@@ -326,14 +351,15 @@ export async function setFingerprint(on: boolean): Promise<void> {
   const saved = await secureStore.seal(UNLOCK_ALIAS, openedWith).catch((error: unknown) => ({ supported: true, error: message(error) }));
   if (!saved.supported || saved.error) return toast(saved.error ?? t("Could not save"), "error");
   ui.fingerprint = true;
-  toast(t("Fingerprint unlock is on"));
+  render();
 }
 export function refresh(): void {
   render();
 }
 
+/** A short note in the corner. The same text replaces itself instead of stacking; successes leave sooner. */
 export function toast(text: string, tone: "ok" | "error" = "ok"): void {
-  showToast(text, { tone });
+  showToast(text, { tone, id: text, duration: tone === "ok" ? 2500 : 6000 });
 }
 
 const sources: Record<string, Key> = {
@@ -477,6 +503,9 @@ export function reload(): void {
   ui.snippets = list<SnippetData>("snippet");
   loadAudit(list);
   loadTransferSettings(list);
+  loadNameFilters(list);
+  loadCommandUse(list);
+  loadShortcuts(list);
   const targets = core().call<Record<SyncProvider, VaultRecord<SyncSettings> | null>>({ op: "sync.settings" });
   ui.syncTargets = {};
   for (const provider of ["r2", "s3"] as const) {
@@ -696,7 +725,9 @@ export function closeTab(id: number): void {
   if (index < 0) return;
   const [tab] = ui.tabs.splice(index, 1);
   for (const session of tab!.panes) endSession(session);
+  if (tab!.files) closeTransfers(tab!.files);
   if (tab!.files) try { core().call({ op: "sftp.close", id: tab!.files.id }); } catch { /* gone */ }
+  if (tab!.files) unwatchEdits(tab!.files.id);
   if (ui.active === id) ui.active = ui.tabs[Math.min(index, ui.tabs.length - 1)]?.id ?? "home";
   render();
 }
@@ -856,7 +887,10 @@ export function cycleTabs(step: 1 | -1): void {
 
 export function tabTitle(tab: Tab): string {
   if (tab.kind === "files") return t("Files · {host}", { host: ui.hosts.find(host => host.id === tab.files?.host)?.data.name ?? t("host") });
-  const titles = tab.panes.map(session => ui.sessions[session]?.title ?? "…");
+  const titles = tab.panes.map(session => {
+    const info = ui.sessions[session];
+    return (info?.host ? ui.hosts.find(host => host.id === info.host)?.data.name : undefined) ?? info?.title ?? "…";
+  });
   return titles.length > 1 ? `${titles[0]} +${titles.length - 1}` : titles[0] ?? "…";
 }
 
@@ -940,8 +974,10 @@ export function openFiles(hostId: string): void {
   const opened = attempt(() => core().call<{ id: number }>({ op: "sftp.open", host: hostId }));
   if (!opened) return toast(ui.error ?? t("Could not open files"), "error");
   const tab: Tab = { id: nextTab++, kind: "files", panes: [], direction: "row", focus: 0, files: { id: opened.id, host: hostId, state: "connecting", path: "", entries: [], loading: false, transfers: [] } };
+  restoreTransfers(tab.files!, takeKept(hostId));
   ui.tabs.push(tab);
   ui.active = tab.id;
+  keepQueue(tab.files!);
   render();
 }
 
@@ -953,14 +989,15 @@ export function joinPath(dir: string, name: string): string {
   return name === ".." ? dir.replace(/\/[^/]+\/?$/, "") || "/" : `${dir.replace(/\/$/, "")}/${name}`;
 }
 
-export async function browse(files: FilesInfo, path: string): Promise<void> {
+/** Lists a remote folder; a failure is shown as `failure` words it, else as the error alone. */
+export async function browse(files: FilesInfo, path: string, failure?: (error: string) => string): Promise<void> {
   files.loading = true;
   render();
   try {
     files.entries = await sftpRequest<RemoteEntry[]>("sftp.list", { id: files.id, path });
     files.path = path;
   } catch (error) {
-    toast(message(error), "error");
+    toast(failure ? failure(message(error)) : message(error), "error");
   } finally {
     files.loading = false;
     render();
@@ -974,13 +1011,198 @@ const waiters = new Map<number, (ok: boolean) => void>();
 /** Lists a transfer in the panel and queues it; resolves once it ends, true when the file arrived. */
 function enqueue(files: FilesInfo, direction: "up" | "down", name: string, args: Transfer["args"], total?: number, edit?: Transfer["edit"]): Promise<boolean> {
   const entry: Transfer = { id: nextTransfer++, name, direction, total, done: 0, state: "queued", args, edit };
+  claimLocal(entry, true);
   files.transfers.unshift(entry);
   // A new transfer brings the panel back, so its progress is never hidden.
   files.transfersOpen = true;
   const outcome = new Promise<boolean>(resolve => waiters.set(entry.id, resolve));
   pump(files);
+  keepQueue(files);
   render();
   return outcome;
+}
+
+/** A transfer kept across restarts: what it takes to list it and run it again. */
+export interface SavedTransfer {
+  name: string;
+  direction: Transfer["direction"];
+  total?: number;
+  /** `running` was cut short by the app or its browser closing. */
+  state: "queued" | "running" | "error";
+  /** The bytes it had when saved: more than its offset means it wrote some of its file. */
+  done: number;
+  message?: string;
+  args: Transfer["args"];
+}
+
+/** The transfers still to do or to retry; a download to edit is not, its copy is gone with the app. */
+export function unfinishedTransfers(transfers: readonly Transfer[]): SavedTransfer[] {
+  return transfers.flatMap(entry => entry.edit || (entry.state !== "queued" && entry.state !== "running" && entry.state !== "error") ? [] : [{ name: entry.name, direction: entry.direction, total: entry.total, state: entry.state, done: entry.done, message: entry.message, args: { ...entry.args } }]);
+}
+
+/** The unfinished transfers of browsers closed while another on their host stayed open, by host. */
+const parked = new Map<string, SavedTransfer[]>();
+
+/** File browsers closed: a walk that queues into one stops, and nothing more is queued there. */
+const closedBrowsers = new Set<number>();
+
+/**
+ * A browser closes: its unfinished transfers are kept, as they are now, for its host's next
+ * browser, and its downloads keep their local paths claimed until then; whoever waits on them,
+ * or on its conflict questions, hears they will not run here.
+ */
+function closeTransfers(files: FilesInfo): void {
+  closedBrowsers.add(files.id);
+  const kept = unfinishedTransfers(files.transfers);
+  if (kept.length) parked.set(files.host, [...(parked.get(files.host) ?? []), ...kept]);
+  const claiming = files.transfers.filter(entry => claimants.has(entry.id));
+  if (claiming.length) parkedClaims.set(files.host, [...(parkedClaims.get(files.host) ?? []), ...claiming]);
+  for (const entry of files.transfers) {
+    waiters.get(entry.id)?.(false);
+    waiters.delete(entry.id);
+  }
+  dropConflicts(files.id);
+  keepQueue(files);
+}
+
+/** The downloads of closed browsers still holding their claims, by host, until the host's next browser lists them. */
+const parkedClaims = new Map<string, Transfer[]>();
+
+/** Local paths downloads that are queued or running write to (as `pathKey` gives them), by how many. */
+const claimedPaths = new Map<string, number>();
+/** The transfers holding a claim in `claimedPaths`. */
+const claimants = new Set<number>();
+
+/** A download claims its local path while it is queued or running, so no other one is sent there. */
+function claimLocal(entry: Transfer, on: boolean): void {
+  if (entry.direction !== "down" || claimants.has(entry.id) === on) return;
+  const key = pathKey(entry.args.local);
+  const count = (claimedPaths.get(key) ?? 0) + (on ? 1 : -1);
+  if (on) claimants.add(entry.id);
+  else claimants.delete(entry.id);
+  if (count > 0) claimedPaths.set(key, count);
+  else claimedPaths.delete(key);
+}
+
+/** A local path as the disk tells paths apart: Windows and macOS ignore case. */
+function pathKey(path: string): string {
+  return process.platform === "win32" || process.platform === "darwin" ? path.toLowerCase() : path;
+}
+
+/**
+ * The kept transfers a new browser on `host` lists: those its closed browsers left, else, with no
+ * browser open on it, the queue saved by the last run. A browser still open keeps its own.
+ */
+export function takeKept(host: string, load: () => SavedTransfer[] = () => loadQueue(host)): SavedTransfer[] {
+  const kept = parked.get(host);
+  parked.delete(host);
+  // The entries `restoreTransfers` makes of them claim the same paths again.
+  for (const entry of parkedClaims.get(host) ?? []) claimLocal(entry, false);
+  parkedClaims.delete(host);
+  return kept ?? (ui.tabs.some(tab => tab.files?.host === host) ? [] : load());
+}
+
+/** What is saved for `host`: the unfinished transfers of its open browsers and of those closed. */
+export function queueFor(host: string): SavedTransfer[] {
+  return [...ui.tabs.flatMap(tab => tab.files?.host === host ? unfinishedTransfers(tab.files.transfers) : []), ...(parked.get(host) ?? [])];
+}
+
+/**
+ * Kept queues are saved in the background, so a failure is logged rather than shown: `ui.error`
+ * belongs to the form in front of the user, and the transfers themselves are not affected.
+ */
+function queueSaveFailed(error: unknown): void {
+  console.error("[termio] could not save the transfer queue:", error);
+}
+
+function loadQueue(host: string): SavedTransfer[] {
+  try {
+    return core().call<{ transfers: SavedTransfer[] }>({ op: "sftp.queue.load", host }).transfers;
+  } catch (error) {
+    console.error("[termio] could not read the kept transfer queue:", error);
+    return [];
+  }
+}
+
+/** Hosts whose queue has a save waiting for its delay: at most one a second, however busy the queue. */
+const queueSaves = new Map<string, ReturnType<typeof setTimeout>>();
+const QUEUE_SAVE_DELAY = 1000;
+/**
+ * The last change of each host's queue not yet known to be written, numbered across hosts. The
+ * number goes with the save: the core drops a save older than the last it wrote for the host.
+ */
+const queueChanges = new Map<string, number>();
+let queueChange = 0;
+
+function keepQueue(files: FilesInfo): void {
+  const host = files.host;
+  queueChanges.set(host, ++queueChange);
+  if (queueSaves.has(host)) return;
+  queueSaves.set(host, setTimeout(() => {
+    queueSaves.delete(host);
+    const change = queueChanges.get(host);
+    Promise.resolve()
+      .then(() => core().callAsync({ op: "sftp.queue.save", host, seq: change, transfers: queueFor(host) }))
+      .then(() => { if (queueChanges.get(host) === change) queueChanges.delete(host); }, queueSaveFailed);
+  }, QUEUE_SAVE_DELAY));
+}
+
+/** Saves at once every queue with a change not yet written, waiting or on its way: the app is ending. */
+export function saveQueues(): void {
+  for (const timer of queueSaves.values()) clearTimeout(timer);
+  queueSaves.clear();
+  for (const [host, change] of queueChanges) {
+    try {
+      core().call({ op: "sftp.queue.save", host, seq: change, transfers: queueFor(host) });
+    } catch (error) {
+      queueSaveFailed(error);
+    }
+  }
+  queueChanges.clear();
+}
+
+/**
+ * Lists kept transfers, newest first as they were. Those still to do wait, held, until resumed;
+ * a download cut short after it wrote some of its file picks up where it stopped. A failed one
+ * keeps its progress, so a retry resumes it too.
+ */
+export function restoreTransfers(files: FilesInfo, saved: readonly SavedTransfer[], size: (path: string) => number | undefined = localSize): void {
+  for (const item of saved) {
+    const entry: Transfer = { id: nextTransfer++, name: item.name, direction: item.direction, total: item.total, done: item.done ?? 0, state: item.state === "error" ? "error" : "queued", message: item.message, args: { ...item.args } };
+    if (item.state === "running") entry.args.offset = resumeOffset(entry, size(entry.args.local));
+    if (entry.state === "queued") Object.assign(entry, { held: true, done: entry.args.offset ?? 0 });
+    claimLocal(entry, entry.state === "queued");
+    files.transfers.push(entry);
+  }
+  if (saved.length) files.transfersOpen = true;
+}
+
+/** Lets the held transfers run. */
+export function resumeHeld(files: FilesInfo): void {
+  for (const entry of files.transfers) entry.held = undefined;
+  pump(files);
+  render();
+}
+
+/** A local file's size; none when it is not there. */
+function localSize(path: string): number | undefined {
+  return existsSync(path) ? statSync(path).size : undefined;
+}
+
+/**
+ * Where a transfer starts when it runs again. A download that wrote some of its file goes on
+ * after the bytes the file has (from the top when it is gone or bigger than the remote file);
+ * anything else starts where it was planned to.
+ */
+export function resumeOffset(entry: Transfer, localBytes: number | undefined): number | undefined {
+  if (entry.direction !== "down" || entry.done <= (entry.args.offset ?? 0)) return entry.args.offset;
+  return localBytes !== undefined && localBytes <= (entry.total ?? Infinity) ? localBytes : 0;
+}
+
+function requeue(entry: Transfer): void {
+  const offset = resumeOffset(entry, entry.direction === "down" ? localSize(entry.args.local) : undefined);
+  Object.assign(entry, { state: "queued", done: offset ?? 0, args: { ...entry.args, offset }, message: undefined, started: undefined, finished: undefined });
+  claimLocal(entry, true);
 }
 
 /** How many transfers of one browser run at once (Settings). */
@@ -990,12 +1212,14 @@ export function concurrentTransfers(): number {
 
 /** Starts queued transfers, oldest first, while fewer than the limit run and the queue is not paused. */
 function pump(files: FilesInfo): void {
-  if (files.paused) return;
+  // Nothing starts before the connection is up (`sftp.ready` pumps), nor in a closed browser:
+  // what that one still had waits, kept, for the host's next one.
+  if (files.paused || files.state !== "ready" || !filesById(files.id)) return;
   let running = files.transfers.filter(item => item.state === "running").length;
   // The panel lists the newest first.
   for (const entry of [...files.transfers].reverse()) {
     if (running >= concurrentTransfers()) break;
-    if (entry.state !== "queued") continue;
+    if (entry.state !== "queued" || entry.held) continue;
     running++;
     void run(files, entry);
   }
@@ -1004,6 +1228,7 @@ function pump(files: FilesInfo): void {
 async function run(files: FilesInfo, entry: Transfer): Promise<void> {
   const request = nextRequest++;
   Object.assign(entry, { request, state: "running", done: entry.args.offset ?? 0, message: undefined, started: Date.now(), finished: undefined });
+  keepQueue(files);
   render();
   try {
     const result = await sftpRequest<{ bytes: number }>(entry.direction === "up" ? "sftp.upload" : "sftp.download", { id: files.id, ...entry.args }, request);
@@ -1019,10 +1244,14 @@ async function run(files: FilesInfo, entry: Transfer): Promise<void> {
   entry.finished = Date.now();
   waiters.get(entry.id)?.(entry.state === "done");
   waiters.delete(entry.id);
+  // Its browser closed and parked it as it was, path claim included: this end changes nothing that is kept.
+  if (closedBrowsers.has(files.id)) return;
+  claimLocal(entry, false);
   // The folder shown is listed again once the last upload into it ends.
   const into = (item: Transfer) => item.direction === "up" && parentPath(item.args.remote) === files.path;
   if (entry.state === "done" && into(entry) && !files.transfers.some(item => into(item) && (item.state === "queued" || item.state === "running"))) void browse(files, files.path);
   pump(files);
+  keepQueue(files);
   render();
 }
 
@@ -1036,25 +1265,29 @@ export function cancelTransfer(files: FilesInfo, entry: Transfer): void {
   if (entry.state === "queued") {
     entry.state = "cancelled";
     entry.finished = Date.now();
+    claimLocal(entry, false);
     waiters.get(entry.id)?.(false);
     waiters.delete(entry.id);
   } else if (entry.state === "running" && entry.request !== undefined) {
     attempt(() => core().call({ op: "sftp.cancel", target: entry.request }));
   }
+  keepQueue(files);
   render();
 }
 
-/** Queues a failed or cancelled transfer again. */
+/** Queues a failed or cancelled transfer again; a download goes on from where it stopped. */
 export function retryTransfer(files: FilesInfo, entry: Transfer): void {
   if (entry.state !== "error" && entry.state !== "cancelled") return;
-  Object.assign(entry, { state: "queued", done: 0, message: undefined, started: undefined, finished: undefined });
+  requeue(entry);
   pump(files);
+  keepQueue(files);
   render();
 }
 
 export function retryFailed(files: FilesInfo): void {
-  for (const entry of files.transfers) if (entry.state === "error" || entry.state === "cancelled") Object.assign(entry, { state: "queued", done: 0, message: undefined, started: undefined, finished: undefined });
+  for (const entry of files.transfers) if (entry.state === "error" || entry.state === "cancelled") requeue(entry);
   pump(files);
+  keepQueue(files);
   render();
 }
 
@@ -1065,6 +1298,7 @@ export function cancelAll(files: FilesInfo): void {
 /** Takes finished transfers off the list: one, or every one in `states`. */
 export function clearTransfers(files: FilesInfo, states: readonly Transfer["state"][], only?: Transfer): void {
   files.transfers = files.transfers.filter(entry => (only && entry !== only) || !states.includes(entry.state));
+  keepQueue(files);
   render();
 }
 
@@ -1087,7 +1321,7 @@ function baseName(path: string): string {
   return path.split(/[\\/]/).pop()!;
 }
 
-/** What an upload does when the folder already has a file of that name. */
+/** What a transfer does when its target already has a file of that name. */
 export type ConflictAction = "overwrite" | "newer" | "size" | "sizeOrNewer" | "resume" | "rename" | "skip";
 
 export const CONFLICT_ACTIONS: readonly ConflictAction[] = ["overwrite", "newer", "size", "sizeOrNewer", "resume", "rename", "skip"];
@@ -1099,37 +1333,72 @@ export interface FileFacts {
 }
 
 export interface UploadConflict {
+  /** The file browser the transfer is for: closing it cancels the question. */
+  browser: number;
+  /** `up`: the remote file is the target; `down`: the local one. */
+  direction: Transfer["direction"];
   local: string;
   remote: string;
   source: FileFacts;
   target: FileFacts;
   action: ConflictAction;
-  /** The name a renamed upload takes. */
+  /** The name a renamed transfer takes. */
   rename: string;
   /** Answer every later conflict the same way. */
   always: boolean;
-  /** `always` lasts only for the files picked together, not for later uploads. */
+  /** `always` lasts only for the files picked together, not for later transfers. */
   queueOnly: boolean;
 }
 
 export type ConflictAnswer = Pick<UploadConflict, "action" | "rename" | "always" | "queueOnly">;
 
-let conflictAnswer: ((answer: ConflictAnswer | undefined) => void) | undefined;
+/** Conflicts waiting for the dialog, in the order asked (other batches, other tabs); the first is shown. */
+const conflicts: { conflict: UploadConflict; resolve: (answer: ConflictAnswer | undefined) => void }[] = [];
 
-/** Closes the dialog: an answer, or `undefined` to cancel the rest of the uploads. */
+/** The setting that keeps "Always use this action" for transfers going `direction`. */
+function conflictSetting(direction: Transfer["direction"]): "uploadConflict" | "downloadConflict" {
+  return direction === "up" ? "uploadConflict" : "downloadConflict";
+}
+
+/**
+ * Answers the dialog shown, or `undefined` to cancel the rest of its transfers; the next question
+ * follows. "Always use this action", beyond the current queue, is saved here.
+ */
 export function answerConflict(answer: ConflictAnswer | undefined): void {
-  const resolve = conflictAnswer;
-  conflictAnswer = undefined;
-  ui.uploadConflict = undefined;
+  const current = conflicts.shift();
+  if (current && answer?.always && !answer.queueOnly) saveTransferSettings({ [conflictSetting(current.conflict.direction)]: answer.action });
+  current?.resolve(answer);
+  showNextConflict();
+}
+
+/** Shows the first waiting question; one whose direction got a saved action while it waited takes that action instead. */
+function showNextConflict(): void {
+  for (let next = conflicts[0]; next; next = conflicts[0]) {
+    const saved = ui.transferSettings[conflictSetting(next.conflict.direction)];
+    if (!saved || saved === "ask") break;
+    conflicts.shift();
+    next.resolve({ action: saved, rename: next.conflict.rename, always: false, queueOnly: false });
+  }
+  ui.uploadConflict = conflicts[0]?.conflict;
   render();
-  resolve?.(answer);
 }
 
 function askConflict(conflict: UploadConflict): Promise<ConflictAnswer | undefined> {
-  conflictAnswer?.(undefined);
-  ui.uploadConflict = conflict;
-  render();
-  return new Promise(resolve => { conflictAnswer = resolve; });
+  return new Promise(resolve => {
+    conflicts.push({ conflict, resolve });
+    if (conflicts.length === 1) {
+      ui.uploadConflict = conflict;
+      render();
+    }
+  });
+}
+
+/** Cancels a closing browser's questions, shown or waiting their turn. */
+function dropConflicts(browser: number): void {
+  for (let index = conflicts.length - 1; index > 0; index--) {
+    if (conflicts[index]!.conflict.browser === browser) conflicts.splice(index, 1)[0]!.resolve(undefined);
+  }
+  if (conflicts[0]?.conflict.browser === browser) answerConflict(undefined);
 }
 
 /** `name (1).ext`, `name (2).ext`… : the first that is not in `taken`. */
@@ -1142,7 +1411,7 @@ export function freeName(name: string, taken: ReadonlySet<string>): string {
   }
 }
 
-/** Where an upload goes under `action`: the remote path and the byte to start from, or none to skip it. */
+/** What a transfer over an existing target does under `action`: the byte to start from, a new name, or none to skip it. */
 export function planUpload(action: ConflictAction, source: FileFacts, target: FileFacts): { offset: number } | "rename" | undefined {
   const newer = source.modified > target.modified;
   const differs = source.size !== target.size;
@@ -1163,32 +1432,53 @@ export function planUpload(action: ConflictAction, source: FileFacts, target: Fi
  * is answered by the saved choice, by the choice kept for these files, or by asking.
  */
 export async function uploadFiles(files: FilesInfo, locals: string[], dir = files.path): Promise<void> {
-  const batch: UploadBatch = { skipped: 0, stopped: false };
+  const batch: TransferBatch = { skipped: 0, stopped: false };
   await uploadInto(files, locals, dir, batch);
   if (batch.skipped) toast(plural(batch.skipped, "{count} file skipped", "{count} files skipped"));
 }
 
 /** The files picked together: the conflict answer kept for them, how many were skipped, and a cancel. */
-interface UploadBatch {
+export interface TransferBatch {
   kept?: ConflictAction;
   skipped: number;
   stopped: boolean;
 }
 
+/**
+ * What to do with a file the target already has: the choice kept for the batch, the one saved in
+ * Settings for this direction, or the dialog's answer. None when the dialog was cancelled, which
+ * stops the batch.
+ */
+async function resolveConflict(batch: TransferBatch, conflict: Omit<UploadConflict, "action" | "always" | "queueOnly">): Promise<{ action: ConflictAction; rename: string } | undefined> {
+  const saved = ui.transferSettings[conflictSetting(conflict.direction)];
+  const kept = batch.kept ?? (saved && saved !== "ask" ? saved : undefined);
+  if (kept) return { action: kept, rename: conflict.rename };
+  const answer = await askConflict({ ...conflict, action: "overwrite", always: false, queueOnly: false });
+  if (!answer) {
+    batch.stopped = true;
+    return undefined;
+  }
+  // Saved in Settings by `answerConflict` unless it is for the current queue only.
+  if (answer.always) batch.kept = answer.action;
+  return { action: answer.action, rename: answer.action === "rename" && answer.rename.trim() ? answer.rename.trim() : conflict.rename };
+}
+
 /** Uploads into `dir`; a local folder is made there and filled with what it holds. */
-async function uploadInto(files: FilesInfo, locals: string[], dir: string, batch: UploadBatch): Promise<void> {
+async function uploadInto(files: FilesInfo, locals: string[], dir: string, batch: TransferBatch): Promise<void> {
   if (locals.length === 0) return;
   let entries: RemoteEntry[];
   try {
     // Listed now, not taken from the screen: the folder may have changed since it was shown.
     entries = await sftpRequest<RemoteEntry[]>("sftp.list", { id: files.id, path: dir });
   } catch (error) {
-    return toast(message(error), "error");
+    // A browser closed meanwhile fails its requests; the walk just ends.
+    if (!closedBrowsers.has(files.id)) toast(message(error), "error");
+    return;
   }
   const taken = new Set(entries.map(entry => entry.name));
   let made = false;
   for (const local of locals) {
-    if (batch.stopped) break;
+    if (batch.stopped || closedBrowsers.has(files.id)) break;
     const name = baseName(local);
     const existing = entries.find(entry => entry.name === name);
     const stat = attempt(() => core().call<FileFacts & { directory?: boolean }>({ op: "file.stat", path: local }));
@@ -1213,7 +1503,7 @@ async function uploadInto(files: FilesInfo, locals: string[], dir: string, batch
           made = true;
         }
       } catch (error) {
-        toast(message(error), "error");
+        if (!closedBrowsers.has(files.id)) toast(message(error), "error");
         continue;
       }
       taken.add(name);
@@ -1230,22 +1520,9 @@ async function uploadInto(files: FilesInfo, locals: string[], dir: string, batch
       continue;
     }
     const target: FileFacts = { size: existing.size, modified: existing.modified };
-    const saved = ui.transferSettings.uploadConflict;
-    let action = batch.kept ?? (saved && saved !== "ask" ? saved : undefined);
-    let rename = freeName(name, taken);
-    if (!action) {
-      const answer = await askConflict({ local, remote: joinPath(dir, name), source: stat, target, action: "overwrite", rename, always: false, queueOnly: false });
-      if (!answer) {
-        batch.stopped = true;
-        break;
-      }
-      action = answer.action;
-      if (answer.action === "rename" && answer.rename.trim()) rename = answer.rename.trim();
-      if (answer.always) {
-        batch.kept = action;
-        if (!answer.queueOnly) saveTransferSettings({ uploadConflict: action });
-      }
-    }
+    const answer = await resolveConflict(batch, { browser: files.id, direction: "up", local, remote: joinPath(dir, name), source: stat, target, rename: freeName(name, taken) });
+    if (!answer) break;
+    const { action, rename } = answer;
     const plan = planUpload(action, stat, target);
     if (!plan) {
       batch.skipped++;
@@ -1271,6 +1548,8 @@ export interface TransferSettings {
   editor: string;
   /** What an upload does over an existing file: `ask`, or the choice made with "Always use this action". */
   uploadConflict?: "ask" | ConflictAction;
+  /** The same for a download over an existing local file. */
+  downloadConflict?: "ask" | ConflictAction;
   /** Transfers of one file browser that run at once; the rest wait in the queue. */
   concurrent?: number;
 }
@@ -1310,7 +1589,7 @@ export function localName(name: string): string {
   return name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/[. ]+$/, "") || "download";
 }
 
-/** `name` in `folder`, or `name (2).ext`, `name (3).ext`… when it is taken: a download never overwrites. */
+/** `name` in `folder`, or `name (2).ext`, `name (3).ext`… when it is taken: the name a renamed download takes. */
 export function freePath(folder: string, name: string, taken: (path: string) => boolean = existsSync): string {
   const safe = localName(name);
   const dot = safe.lastIndexOf(".");
@@ -1324,14 +1603,20 @@ export function freePath(folder: string, name: string, taken: (path: string) => 
 export async function saveDownload(files: FilesInfo, entry: RemoteEntry): Promise<void> {
   if (ui.transferSettings.download === "folder") {
     const folder = downloadFolder();
+    let usable = true;
     try {
       mkdirSync(folder, { recursive: true });
-      const local = freePath(folder, entry.name);
-      if (await download(files, entry, local)) toast(t("Saved to {path}", { path: local }));
-      return;
     } catch (error) {
       // A folder that cannot be made (another device's path, no permission): ask instead.
       toast(t("Could not use the download folder: {error}", { error: message(error) }), "error");
+      usable = false;
+    }
+    if (usable) {
+      const batch: TransferBatch = { skipped: 0, stopped: false };
+      const queued = await downloadFile(files, entry, folder, files.path, batch);
+      if (batch.skipped) toast(plural(batch.skipped, "{count} file skipped", "{count} files skipped"));
+      if (queued) await queued.outcome;
+      return;
     }
   }
   const local = await dialogs.save(entry.name);
@@ -1359,22 +1644,69 @@ export async function saveDownloads(files: FilesInfo, entries: RemoteEntry[], pi
   if (folder) await downloadEntries(files, entries, folder);
 }
 
-/** Queues the downloads of `entries` of the remote `dir` into a local folder; never over a local file. */
+/**
+ * Queues the downloads of `entries` of the remote `dir` into a local folder, folders into the
+ * local ones of the same name. A file already there is answered as for an upload: by the saved
+ * choice, by the one kept for these files, or by asking.
+ */
 export async function downloadEntries(files: FilesInfo, entries: RemoteEntry[], folder: string, dir = files.path): Promise<void> {
+  const batch: TransferBatch = { skipped: 0, stopped: false };
+  await downloadBatch(files, entries, folder, dir, batch);
+  if (batch.skipped) toast(plural(batch.skipped, "{count} file skipped", "{count} files skipped"));
+}
+
+async function downloadBatch(files: FilesInfo, entries: RemoteEntry[], folder: string, dir: string, batch: TransferBatch): Promise<void> {
   for (const entry of entries) {
-    const remote = joinPath(dir, entry.name);
-    const local = freePath(folder, entry.name);
+    if (batch.stopped || closedBrowsers.has(files.id)) break;
     if (!entry.directory) {
-      void enqueue(files, "down", entry.name, { remote, local }, entry.size);
+      await downloadFile(files, entry, folder, dir, batch);
       continue;
     }
+    const remote = joinPath(dir, entry.name);
+    const local = join(folder, localName(entry.name));
     try {
       mkdirSync(local, { recursive: true });
-      await downloadEntries(files, await sftpRequest<RemoteEntry[]>("sftp.list", { id: files.id, path: remote }), local, remote);
+      // Links to folders inside are not followed: one back up the tree would never end.
+      const inside = await sftpRequest<RemoteEntry[]>("sftp.list", { id: files.id, path: remote });
+      await downloadBatch(files, inside.filter(child => !(child.directory && child.link != null)), local, remote, batch);
     } catch (error) {
-      toast(message(error), "error");
+      // A browser closed meanwhile fails its requests; the walk just ends.
+      if (!closedBrowsers.has(files.id)) toast(message(error), "error");
     }
   }
+}
+
+/** Queues one remote file of `dir` into `folder`: where it goes and its outcome, or none when it is not sent. */
+async function downloadFile(files: FilesInfo, entry: RemoteEntry, folder: string, dir: string, batch: TransferBatch): Promise<{ local: string; outcome: Promise<boolean> } | undefined> {
+  const remote = joinPath(dir, entry.name);
+  const claimed = (path: string) => claimedPaths.has(pathKey(path));
+  const taken = (path: string) => existsSync(path) || claimed(path);
+  // The browser may close while the dialog asks: nothing is queued into a closed one.
+  const queue = (local: string, name: string, offset?: number) => closedBrowsers.has(files.id) ? undefined : { local, outcome: enqueue(files, "down", name, offset === undefined ? { remote, local } : { remote, local, offset }, entry.size) };
+  let local = join(folder, localName(entry.name));
+  // Another download goes there already (this same file, or a name a local disk turns into the same one): this one takes a free name.
+  if (claimed(local)) local = freePath(folder, entry.name, taken);
+  if (!existsSync(local)) return queue(local, basename(local));
+  const stat = statSync(local);
+  if (stat.isDirectory()) {
+    toast(t("{name} is a folder on this computer; not downloaded", { name: entry.name }), "error");
+    return undefined;
+  }
+  const source: FileFacts = { size: entry.size, modified: entry.modified };
+  const target: FileFacts = { size: stat.size, modified: Math.floor(stat.mtimeMs / 1000) };
+  const answer = await resolveConflict(batch, { browser: files.id, direction: "down", local, remote, source, target, rename: basename(freePath(folder, entry.name, taken)) });
+  if (!answer) return undefined;
+  const plan = planUpload(answer.action, source, target);
+  if (!plan) {
+    batch.skipped++;
+    return undefined;
+  }
+  // A typed name that is taken as well gets a number instead of overwriting what is there.
+  if (plan === "rename") {
+    const to = freePath(folder, answer.rename, taken);
+    return queue(to, basename(to), 0);
+  }
+  return queue(local, basename(local), plan.offset);
 }
 
 /** Shows a downloaded file's folder in the system's file manager. */
@@ -1436,9 +1768,9 @@ export function openLocalFile(path: string): void {
 }
 
 /**
- * Downloads a remote file into a fresh temporary folder and opens it to edit. Its row in the
- * transfers panel then offers to send the edited copy back. No file watching: the runtime has no
- * change events, and polling the file would be the only way.
+ * Downloads a remote file into a fresh temporary folder and opens it to edit. The core then
+ * watches the copy (the runtime has no change events): each save asks whether to upload it back.
+ * Its row in the transfers panel also offers to send the edited copy back.
  */
 export async function editRemote(files: FilesInfo, entry: RemoteEntry): Promise<void> {
   if (ANDROID) return;
@@ -1449,12 +1781,108 @@ export async function editRemote(files: FilesInfo, entry: RemoteEntry): Promise<
     return toast(message(error), "error");
   }
   const remote = joinPath(files.path, entry.name);
-  if (await enqueue(files, "down", entry.name, { remote, local }, entry.size, { local, remote })) openLocalFile(local);
+  if (!(await enqueue(files, "down", entry.name, { remote, local }, entry.size, { local, remote }))) return;
+  // The tab closed while the file came down: nothing is left to upload it into.
+  if (!filesById(files.id)) return;
+  watchEdit(files, entry.name, local, remote);
+  openLocalFile(local);
 }
 
 /** Sends the edited copy of a file back over the original. */
 export function uploadEdited(files: FilesInfo, item: Transfer): void {
-  if (item.edit) upload(files, item.edit.local, item.edit.remote);
+  if (item.edit) sendEdited(files, item.edit.local, item.edit.remote);
+}
+
+/** Resolves once a queued or running transfer ends. */
+function ended(entry: Transfer): Promise<void> {
+  return new Promise(resolve => {
+    const before = waiters.get(entry.id);
+    waiters.set(entry.id, ok => { before?.(ok); resolve(); });
+  });
+}
+
+/** The browser and remote file of each edited copy waiting for the upload before it to end. */
+const editSends = new Set<string>();
+
+/**
+ * Uploads an edited copy over the original, one upload at a time: two writing the same remote
+ * file at once could leave the old tail in it. The new one waits for the one under way to end
+ * (cancelling it would leave the file cut short until the new one runs) and then sends the copy
+ * as it is by then; a queued upload of this copy is left to send the newest save itself.
+ */
+function sendEdited(files: FilesInfo, local: string, remote: string): void {
+  const key = `${files.id}\n${remote}`;
+  if (editSends.has(key)) return;
+  const active = files.transfers.find(item => item.direction === "up" && item.args.remote === remote && (item.state === "queued" || item.state === "running"));
+  if (active?.state === "queued" && active.args.local === local && !active.args.offset) return;
+  if (!active) return upload(files, local, remote);
+  editSends.add(key);
+  void ended(active).then(() => {
+    editSends.delete(key);
+    if (filesById(files.id)) upload(files, local, remote);
+  });
+}
+
+/** A local copy opened in the editor, watched by the core for saves. */
+export interface EditWatch {
+  watch: number;
+  /** The file browser it was downloaded from. */
+  files: number;
+  name: string;
+  local: string;
+  remote: string;
+}
+
+const editWatches = new Map<number, EditWatch>();
+/** Saved copies waiting for an answer; the first is asked. */
+export const editPrompts: EditWatch[] = [];
+
+function watchEdit(files: FilesInfo, name: string, local: string, remote: string): void {
+  try {
+    const { watch } = core().call<{ watch: number }>({ op: "edit.watch", path: local });
+    editWatches.set(watch, { watch, files: files.id, name, local, remote });
+  } catch (error) {
+    toast(message(error), "error");
+  }
+}
+
+function unwatchEdit(watch: number): void {
+  editWatches.delete(watch);
+  const index = editPrompts.findIndex(item => item.watch === watch);
+  if (index >= 0) editPrompts.splice(index, 1);
+  try { core().call({ op: "edit.unwatch", watch }); } catch { /* the core is gone, and its watches */ }
+}
+
+/** Stops watching the copies a file browser opened, once it closes. */
+function unwatchEdits(files: number): void {
+  for (const item of [...editWatches.values()]) if (item.files === files) unwatchEdit(item.watch);
+}
+
+/** A watched copy was saved: asks whether to upload it, once while the question is open. */
+export function editChanged(watch: number): void {
+  const item = editWatches.get(watch);
+  if (!item || editPrompts.includes(item)) return;
+  if (!filesById(item.files)) return unwatchEdit(watch);
+  editPrompts.push(item);
+  render();
+}
+
+export type EditAnswer = "upload" | "ignore" | "stop";
+
+/** Upload the saved copy over the original, leave it this time, or stop watching it. */
+export function answerEdit(item: EditWatch, answer: EditAnswer): void {
+  const index = editPrompts.indexOf(item);
+  if (index >= 0) editPrompts.splice(index, 1);
+  const files = filesById(item.files);
+  if (answer === "upload" && files) sendEdited(files, item.local, item.remote);
+  if (answer === "stop") unwatchEdit(item.watch);
+  render();
+}
+
+/** Adds a line to a file browser's protocol log. */
+function logTo(files: FilesInfo, line: SftpLogLine): void {
+  if (!files.log) files.log = [];
+  appendLog(files.log, line);
 }
 
 /** Makes a folder in the folder shown; `enter` opens it once made. */
@@ -1521,12 +1949,29 @@ export async function renameEntry(files: FilesInfo, entry: RemoteEntry, name: st
   }
 }
 
-/** `chmod`: sets the permission bits of entries (`0o755`), then lists the folder again; true when all took it. */
-export async function chmodEntries(files: FilesInfo, entries: RemoteEntry[], mode: number): Promise<boolean> {
+/** What a recursive `chmod` changes inside a folder: its files, its folders, or everything. */
+export type ChmodScope = "files" | "folders" | "all";
+
+/**
+ * The `chmod` of each picked entry. Alone, every one changes, a link's target included. With
+ * `recursive`, the scope picks them too, as FileZilla does: a folder recurses (the core applies
+ * the scope to it and to what it holds), a file changes unless only folders are asked, and a link
+ * is not followed.
+ */
+export function chmodPlan(entries: RemoteEntry[], recursive?: ChmodScope): { entry: RemoteEntry; recursive?: ChmodScope }[] {
+  if (!recursive) return entries.map(entry => ({ entry }));
+  return entries.flatMap(entry => entry.link != null ? [] : entry.directory ? [{ entry, recursive }] : recursive === "folders" ? [] : [{ entry }]);
+}
+
+/**
+ * `chmod`: sets the permission bits of entries (`0o755`), then lists the folder again; true when
+ * all took it. With `recursive`, as `chmodPlan` says.
+ */
+export async function chmodEntries(files: FilesInfo, entries: RemoteEntry[], mode: number, recursive?: ChmodScope): Promise<boolean> {
   let ok = true;
-  for (const entry of entries) {
+  for (const { entry, recursive: scope } of chmodPlan(entries, recursive)) {
     try {
-      await sftpRequest("sftp.chmod", { id: files.id, path: joinPath(files.path, entry.name), mode: mode & 0o7777 });
+      await sftpRequest("sftp.chmod", { id: files.id, path: joinPath(files.path, entry.name), mode: mode & 0o7777, ...(scope ? { recursive: scope } : {}) });
     } catch (error) {
       toast(`${entry.name}: ${message(error)}`, "error");
       ok = false;
@@ -1534,6 +1979,88 @@ export async function chmodEntries(files: FilesInfo, entries: RemoteEntry[], mod
   }
   await browse(files, files.path);
   return ok;
+}
+
+/** What `sftp.search` looks for: sizes in bytes, times in seconds since the epoch; it stops after `limit` matches. */
+export interface SearchQuery {
+  pattern: string;
+  minSize?: number;
+  maxSize?: number;
+  after?: number;
+  before?: number;
+  limit?: number;
+}
+
+/** An entry a search found, and the folder it is in. */
+export interface Found {
+  dir: string;
+  entry: RemoteEntry;
+}
+
+/**
+ * Who gets the matches of a running search, by request: until its `done` event, which a
+ * cancelled search sends after its result, with what it held when it stopped.
+ */
+const finders = new Map<number, (found: Found[]) => void>();
+
+/**
+ * Searches the tree under `root`; `found` gets the matches in batches as they arrive, a stopped
+ * search's last ones after `done` rejects. `done` resolves to how many matched and whether it
+ * stopped at the limit, or rejects ("cancelled" once `cancelSearch` stopped it).
+ */
+export function searchRemote(files: FilesInfo, root: string, query: SearchQuery, found: (found: Found[]) => void): { request: number; done: Promise<{ count: number; limited: boolean }> } {
+  const request = nextRequest++;
+  finders.set(request, found);
+  const done = sftpRequest<{ count: number; limited?: boolean }>("sftp.search", { id: files.id, path: root, ...query }, request)
+    .then(result => ({ count: result.count, limited: result.limited === true }));
+  // A request refused before it ran sends no `done`.
+  done.catch((error: unknown) => { if (message(error) !== "cancelled") finders.delete(request); });
+  return { request, done };
+}
+
+export function cancelSearch(request: number): void {
+  attempt(() => core().call({ op: "sftp.cancel", target: request }));
+}
+
+/** The matches of one `sftp.found` event. */
+export function foundOf(event: Record<string, unknown>): Found[] {
+  return ((event.found ?? []) as (RemoteEntry & { dir: string })[]).map(({ dir, ...entry }) => ({ dir, entry }));
+}
+
+/**
+ * How found entries download, folder by folder: with `root`, each into the local folders
+ * between `root` and it, so one name in two folders never collides; else all into one folder.
+ * A found folder brings what it holds, so nothing found inside it comes a second time.
+ */
+export function foundDownloads(found: Found[], root?: string): { dir: string; entries: RemoteEntry[]; local: string[] }[] {
+  const folders = found.filter(item => item.entry.directory).map(item => joinPath(item.dir, item.entry.name));
+  const inside = (dir: string) => folders.some(folder => dir === folder || dir.startsWith(`${folder}/`));
+  const plans = new Map<string, { dir: string; entries: RemoteEntry[]; local: string[] }>();
+  for (const item of found.filter(item => !inside(item.dir))) {
+    let plan = plans.get(item.dir);
+    if (!plan) {
+      const local = root === undefined ? [] : item.dir.slice(root.replace(/\/$/, "").length).split("/").filter(Boolean);
+      plans.set(item.dir, (plan = { dir: item.dir, entries: [], local }));
+    }
+    plan.entries.push(item.entry);
+  }
+  return [...plans.values()];
+}
+
+/** Downloads found entries, as `foundDownloads` lays them out: into the download folder, or one picked. */
+export async function downloadFound(files: FilesInfo, found: Found[], root?: string): Promise<void> {
+  if (found.length === 0) return;
+  const folder = ui.transferSettings.download === "folder" ? downloadFolder() : await dialogs.folder(t("Download to"));
+  if (!folder) return;
+  for (const plan of foundDownloads(found, root)) {
+    const local = join(folder, ...plan.local.map(localName));
+    try {
+      mkdirSync(local, { recursive: true });
+    } catch (error) {
+      return toast(t("Could not use the download folder: {error}", { error: message(error) }), "error");
+    }
+    await downloadEntries(files, plan.entries, local, plan.dir);
+  }
 }
 
 /** A shell's title, shortened: shells often report their own full path. */
@@ -1554,10 +2081,7 @@ export function generateKey(name: string): boolean {
 
 export function importKey(name: string, privateKey: string, passphrase: string): boolean {
   const created = attempt(() => core().call({ op: "keys.import", name: name.trim() || t("Imported key"), private: privateKey, passphrase }));
-  if (created) {
-    reload();
-    toast(t("Key imported"));
-  }
+  if (created) reload();
   return created !== undefined;
 }
 
@@ -1611,7 +2135,7 @@ export function disableSync(provider: SyncProvider): void {
     if (disabled === undefined) return;
     reload();
     ui.sync = Object.keys(ui.syncTargets).length ? ui.sync : { configured: false, state: "idle", message: undefined, at: 0 };
-    toast(t("{provider} is off", { provider: providerName(provider) }));
+    render();
   });
 }
 
@@ -1621,8 +2145,9 @@ function sessionOf(event: CoreEvent): SessionInfo | undefined {
   return typeof event.session === "number" ? ui.sessions[event.session] : undefined;
 }
 
-export function listen(): void {
-  onCoreEvent(event => {
+/** Applies core events to the state until the returned function is called. */
+export function listen(): () => void {
+  return onCoreEvent(event => {
     switch (event.type) {
       case "session.status": {
         const info = sessionOf(event);
@@ -1655,13 +2180,13 @@ export function listen(): void {
         const detail = String(event.detail ?? "");
         if (event.kind === "latency") info.latency = Number(detail);
         else if (event.kind === "transport") info.transport = detail === "agent" ? "agent" : "ssh";
-        else if (event.kind === "agent") toast(detail, "ok");
+        // Why the agent is not in use: the status bar's "make this session resumable" chip already says it.
+        else if (event.kind === "agent") return;
         else if (event.kind === "reconnect") info.reason = detail;
         else if (event.kind === "forward.up" || event.kind === "forward.error") {
           const label = detail.split(" ")[0]!;
           const rest = detail.slice(label.length + 1);
           info.forwards = [...info.forwards.filter(item => item.label !== label), { label, ok: event.kind === "forward.up", message: rest || undefined }];
-          if (event.kind === "forward.error") toast(t("Port forward {label} failed: {error}", { label, error: rest }), "error");
         } else return;
         break;
       }
@@ -1676,8 +2201,7 @@ export function listen(): void {
       const state = String(event.state) as AgentInstall["state"];
       ui.agentInstall = { ...ui.agentInstall, [host]: { state, message: String(event.message ?? ""), at: Date.now() } };
       const name = ui.hosts.find(record => record.id === host)?.data.name ?? t("the server");
-      if (state === "done") toast(t("Agent ready on {name}: new sessions there are resumable", { name }));
-      else if (state === "error") toast(t("Agent install on {name} failed", { name }), "error");
+      if (state === "error") toast(t("Agent install on {name} failed", { name }), "error");
       break;
     }
     case "audit": {
@@ -1706,7 +2230,9 @@ export function listen(): void {
         if (!files) return;
         files.state = "ready";
         files.home = String(event.home ?? "/");
-        void browse(files, files.home);
+        logTo(files, { time: Date.now(), op: "connect", state: "ok", detail: { path: files.home } });
+        void openStartFolder(files);
+        pump(files);
         break;
       }
       case "sftp.error": {
@@ -1714,18 +2240,38 @@ export function listen(): void {
         if (!files) return;
         files.state = "error";
         files.message = String(event.message ?? t("Could not connect"));
+        logTo(files, { time: Date.now(), op: "connect", state: "error", detail: {}, message: files.message });
         break;
       }
+      case "sftp.log": {
+        const files = filesById(Number(event.id));
+        if (!files) return;
+        logTo(files, logLine(event));
+        break;
+      }
+      case "edit.changed":
+        editChanged(Number(event.watch));
+        return;
       case "sftp.result": {
         const resolve = pending.get(Number(event.request));
         pending.delete(Number(event.request));
         resolve?.(event as unknown as { ok: boolean; value?: unknown; error?: string });
         return;
       }
+      case "sftp.found": {
+        const request = Number(event.request);
+        finders.get(request)?.(foundOf(event));
+        if (event.done === true) finders.delete(request);
+        break;
+      }
       case "sftp.progress": {
         for (const tab of ui.tabs) {
           const entry = tab.files?.transfers.find(item => item.request === Number(event.request));
-          if (entry && entry.state === "running") entry.done = Number(event.done);
+          if (entry && entry.state === "running") {
+            entry.done = Number(event.done);
+            // What it wrote decides whether it resumes after a restart.
+            keepQueue(tab.files!);
+          }
         }
         break;
       }

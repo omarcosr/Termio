@@ -2,7 +2,7 @@
 //   bun scripts/ui-check.tsx            (CPU renderer, so the captures include the terminal)
 //   UI_SIZE=360x740 TERMIO_TOUCH=1 bun scripts/ui-check.tsx   (a phone: compact layout, touch controls)
 import { Window, createTestRenderer, darkTheme } from "@tarve/core";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -275,6 +275,20 @@ try {
   const { editPathForTest } = await import("../app/views/Files");
   editPathForTest(ui.tabs.find(item => item.id === 999)!.files!);
   await shot("files-path");
+  // The local pane beside the list, comparing the two folders: desktop only.
+  if ((width ?? 0) >= 720) {
+    const { cancelPath } = await import("../app/views/Files");
+    const { listLocal, localState } = await import("../app/state/local");
+    const browser = ui.tabs.find(item => item.id === 999)!.files!;
+    cancelPath(browser);
+    const releases = join(dir, "releases");
+    mkdirSync(join(releases, "2026-11"), { recursive: true });
+    writeFileSync(join(releases, "checksums.txt"), "x".repeat(412));
+    writeFileSync(join(releases, "termio-0.4.2-linux-x64.tar.gz"), "partial");
+    writeFileSync(join(releases, "notes.md"), "# notes");
+    Object.assign(localState(browser), { open: true, compare: true, path: releases, entries: listLocal(releases) });
+    await shot("files-local");
+  }
   ui.tabs.pop();
   ui.active = tab.id;
 

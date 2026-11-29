@@ -505,11 +505,184 @@ pub struct RemoteEntry {
     pub modified: u64,
     /// Permission bits (`0o755`), without the file type.
     pub mode: u32,
+    /// Where a symbolic link points, as the server stores it (empty when it cannot be read);
+    /// `directory`, `size`, `modified` and `mode` are then those of what it points to, which is
+    /// also what a `chmod` of the link changes.
+    pub link: Option<String>,
+    /// The owner and group: names when the server's listing gives them, else the numeric ids;
+    /// empty when it reports neither.
+    pub owner: String,
+    pub group: String,
+}
+
+/// Which items a recursive `chmod` changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChmodScope {
+    Files,
+    Folders,
+    All,
+}
+
+impl ChmodScope {
+    fn takes(self, directory: bool) -> bool {
+        match self {
+            Self::Files => !directory,
+            Self::Folders => directory,
+            Self::All => true,
+        }
+    }
+}
+
+/// What a remote search looks for. A name pattern with `*` or `?` must match the whole name;
+/// any other pattern matches names containing it. Case is ignored. Size limits leave folders out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchQuery {
+    pub pattern: String,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    /// Modified at or after / before these times, in seconds since the epoch.
+    pub after: Option<u64>,
+    pub before: Option<u64>,
+    /// The search stops once it found this many.
+    pub limit: Option<u64>,
+}
+
+impl SearchQuery {
+    pub fn matches(&self, entry: &RemoteEntry) -> bool {
+        self.named(entry) && self.fits(entry)
+    }
+
+    fn named(&self, entry: &RemoteEntry) -> bool {
+        let name = entry.name.to_lowercase();
+        let pattern = self.pattern.to_lowercase();
+        if pattern.contains(['*', '?']) { wildcard(&pattern.chars().collect::<Vec<_>>(), &name.chars().collect::<Vec<_>>()) } else { name.contains(&pattern) }
+    }
+
+    /// The size and date conditions.
+    fn fits(&self, entry: &RemoteEntry) -> bool {
+        let sized = (self.min_size.is_none() && self.max_size.is_none()) || (!entry.directory && self.min_size.is_none_or(|min| entry.size >= min) && self.max_size.is_none_or(|max| entry.size <= max));
+        sized && self.after.is_none_or(|after| entry.modified >= after) && self.before.is_none_or(|before| entry.modified < before)
+    }
+}
+
+/// `*` for any run of characters, `?` for one. On a mismatch only the last `*` takes one more
+/// character, so the time stays within pattern length × name length.
+fn wildcard(pattern: &[char], name: &[char]) -> bool {
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if pattern.get(p) == Some(&'*') {
+            star = Some((p, n));
+            p += 1;
+        } else if pattern.get(p).is_some_and(|c| *c == '?' || *c == name[n]) {
+            p += 1;
+            n += 1;
+        } else if let Some((at, taken)) = star {
+            star = Some((at, taken + 1));
+            (p, n) = (at + 1, taken + 1);
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
+
+/// The owner and group columns of an `ls -l` style long name, which SFTP servers send with
+/// each entry; the attributes themselves only carry numeric ids. A name with a space, or a
+/// server with other columns, moves the link count and the size off their places: then none.
+fn long_name_owners(long_name: &str, size: Option<u64>) -> Option<(String, String)> {
+    let fields: Vec<&str> = long_name.split_whitespace().collect();
+    let mode = fields.first()?.as_bytes();
+    let ls = mode.len() >= 10 && b"-dlcbpsD".contains(&mode[0]) && mode[1..10].iter().all(|bit| b"-rwxsStTl".contains(bit));
+    let number = |field: &str| field.parse::<u64>().ok().filter(|_| field.bytes().all(|byte| byte.is_ascii_digit()));
+    let aligned = fields.len() >= 9 && number(fields[1]).is_some() && number(fields[4]).is_some_and(|listed| size.is_none_or(|size| size == listed));
+    (ls && aligned).then(|| (fields[2].to_owned(), fields[3].to_owned()))
+}
+
+/// What a walk over a tree did: how many items it changed or deleted, and those it could not,
+/// with why. One failure does not stop the walk.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WalkOutcome {
+    pub done: u64,
+    pub failed: Vec<(String, String)>,
+}
+
+impl WalkOutcome {
+    /// Counts or keeps one item's result; true when it went through.
+    fn record(&mut self, path: &str, result: Result<(), String>) -> bool {
+        match result {
+            Ok(()) => {
+                self.done += 1;
+                true
+            }
+            Err(error) => {
+                self.failed.push((path.to_owned(), error));
+                false
+            }
+        }
+    }
+
+    /// The count when nothing failed; else how many failed, the first few with why.
+    pub fn into_result(self) -> Result<u64, String> {
+        const SHOWN: usize = 3;
+        if self.failed.is_empty() {
+            return Ok(self.done);
+        }
+        let mut text = format!("{} item(s) failed: ", self.failed.len());
+        text.push_str(&self.failed.iter().take(SHOWN).map(|(path, error)| format!("{path}: {error}")).collect::<Vec<_>>().join("; "));
+        if self.failed.len() > SHOWN {
+            text.push_str(&format!("; and {} more", self.failed.len() - SHOWN));
+        }
+        Err(text)
+    }
+}
+
+fn child_path(dir: &str, name: &str) -> String {
+    format!("{}/{}", dir.trim_end_matches('/'), name)
+}
+
+/// Links resolved at once: a request queued behind thousands of others would run past the
+/// session's 10-second reply timeout.
+const LINKS_AT_ONCE: usize = 32;
+
+/// One line of a directory listing, as the server sent it.
+struct Listed {
+    name: String,
+    long_name: String,
+    attrs: russh_sftp::protocol::FileAttributes,
+}
+
+/// An open remote directory: closed even when the listing is dropped half-way, as a cancelled
+/// job drops it, so the server is not left holding the handle.
+struct OpenDir {
+    raw: Arc<russh_sftp::client::RawSftpSession>,
+    handle: Option<String>,
+}
+
+impl OpenDir {
+    async fn close(mut self) -> Result<(), String> {
+        let Some(handle) = self.handle.take() else { return Ok(()) };
+        self.raw.close(handle).await.map(|_| ()).map_err(|error| error.to_string())
+    }
+}
+
+impl Drop for OpenDir {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let raw = self.raw.clone();
+            runtime().spawn(async move {
+                let _ = raw.close(handle).await;
+            });
+        }
+    }
 }
 
 /// A file transfer session on its own connection, so a big copy never slows the shell.
 pub struct Sftp {
     session: russh_sftp::client::SftpSession,
+    /// Listings go through the raw protocol on a second channel: only it keeps the long names.
+    /// None when the server allows one channel; listings then show numeric owners.
+    raw: Option<Arc<russh_sftp::client::RawSftpSession>>,
     _handle: Handle<Client>,
     _hops: Vec<Handle<Client>>,
 }
@@ -526,37 +699,134 @@ impl Sftp {
         let channel = handle.channel_open_session().await.map_err(|error| fail("open a channel", error))?;
         channel.request_subsystem(true, "sftp").await.map_err(|error| fail("start SFTP", error))?;
         let session = russh_sftp::client::SftpSession::new(channel.into_stream()).await.map_err(|error| fail("SFTP", error))?;
-        Ok(Self { session, _handle: handle, _hops: hops })
+        let raw = Self::listing_channel(&handle).await;
+        Ok(Self { session, raw, _handle: handle, _hops: hops })
+    }
+
+    /// The second SFTP channel, for listings with long names; none when the server refuses it
+    /// (OpenSSH's `MaxSessions 1`, a subsystem limit).
+    async fn listing_channel(handle: &Handle<Client>) -> Option<Arc<russh_sftp::client::RawSftpSession>> {
+        let mut channel = handle.channel_open_session().await.ok()?;
+        channel.request_subsystem(true, "sftp").await.ok()?;
+        loop {
+            match channel.wait().await? {
+                ChannelMsg::Success => break,
+                ChannelMsg::Failure => return None,
+                _ => {}
+            }
+        }
+        let raw = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+        raw.init().await.ok()?;
+        Some(Arc::new(raw))
+    }
+
+    async fn read_dir(&self, path: &str) -> Result<Vec<Listed>, String> {
+        use russh_sftp::client::error::Error;
+        let Some(raw) = &self.raw else {
+            let entries = self.session.read_dir(path).await.map_err(|error| error.to_string())?;
+            return Ok(entries.map(|entry| Listed { name: entry.file_name(), long_name: String::new(), attrs: entry.metadata() }).collect());
+        };
+        let handle = raw.opendir(path).await.map_err(|error| error.to_string())?.handle;
+        let open = OpenDir { raw: raw.clone(), handle: Some(handle.clone()) };
+        let mut files = Vec::new();
+        let ended = loop {
+            match raw.readdir(handle.as_str()).await {
+                Ok(name) => files.extend(name.files.into_iter().map(|file| Listed { name: file.filename, long_name: file.longname, attrs: file.attrs })),
+                Err(Error::Status(status)) if status.status_code == russh_sftp::protocol::StatusCode::Eof => break Ok(()),
+                Err(error) => break Err(error.to_string()),
+            }
+        };
+        let closed = open.close().await;
+        ended.and(closed.map(|_| files))
+    }
+
+    /// A folder's entries as the server lists them: a link is marked, with an empty target, and
+    /// keeps its own attributes; nothing is asked about what it points to.
+    async fn entries(&self, path: &str) -> Result<Vec<RemoteEntry>, String> {
+        let listed = self.read_dir(path).await?;
+        Ok(listed
+            .into_iter()
+            .filter(|file| file.name != "." && file.name != "..")
+            .map(|file| {
+                let attrs = &file.attrs;
+                let ids = || (attrs.uid.map(|uid| uid.to_string()).unwrap_or_default(), attrs.gid.map(|gid| gid.to_string()).unwrap_or_default());
+                let (owner, group) = long_name_owners(&file.long_name, attrs.size).unwrap_or_else(ids);
+                RemoteEntry {
+                    directory: attrs.file_type().is_dir(),
+                    size: attrs.size.unwrap_or(0),
+                    modified: attrs.mtime.unwrap_or(0) as u64,
+                    mode: attrs.permissions.unwrap_or(0) & 0o7777,
+                    link: attrs.file_type().is_symlink().then(String::new),
+                    owner,
+                    group,
+                    name: file.name,
+                }
+            })
+            .collect())
+    }
+
+    /// Fills in where the links among `entries` of `dir` point, and what they point to, several
+    /// at a time. A broken link stays a file with its own attributes.
+    async fn resolve_links(&self, dir: &str, entries: &mut [RemoteEntry]) {
+        use futures_util::StreamExt;
+        let links: Vec<(usize, String)> = entries.iter().enumerate().filter(|(_, entry)| entry.link.is_some()).map(|(index, entry)| (index, child_path(dir, &entry.name))).collect();
+        let resolved: Vec<_> = futures_util::stream::iter(links)
+            .map(|(index, path)| async move {
+                let (target, attrs) = tokio::join!(self.session.read_link(path.as_str()), self.session.metadata(path.as_str()));
+                (index, target.unwrap_or_default(), attrs.ok())
+            })
+            .buffered(LINKS_AT_ONCE)
+            .collect()
+            .await;
+        for (index, target, attrs) in resolved {
+            let entry = &mut entries[index];
+            entry.link = Some(target);
+            if let Some(attrs) = attrs {
+                entry.directory = attrs.file_type().is_dir();
+                entry.size = if entry.directory { 0 } else { attrs.size.unwrap_or(0) };
+                entry.modified = attrs.mtime.unwrap_or(0) as u64;
+                entry.mode = attrs.permissions.unwrap_or(0) & 0o7777;
+            }
+        }
     }
 
     pub async fn home(&self) -> Result<String, String> {
         self.session.canonicalize(".").await.map_err(|error| error.to_string())
     }
 
-    /// Directories first, then by name.
+    /// Directories first, then by name. A link to a folder counts as a folder.
     pub async fn list(&self, path: &str) -> Result<Vec<RemoteEntry>, String> {
-        let mut entries: Vec<RemoteEntry> = self
-            .session
-            .read_dir(path)
-            .await
-            .map_err(|error| error.to_string())?
-            .filter(|entry| entry.file_name() != "." && entry.file_name() != "..")
-            .map(|entry| {
-                let meta = entry.metadata();
-                RemoteEntry { name: entry.file_name(), directory: meta.is_dir(), size: meta.size.unwrap_or(0), modified: meta.mtime.unwrap_or(0) as u64, mode: meta.permissions.unwrap_or(0) & 0o7777 }
-            })
-            .collect();
+        let mut entries = self.entries(path).await?;
+        self.resolve_links(path, &mut entries).await;
         entries.sort_by(|a, b| b.directory.cmp(&a.directory).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         Ok(entries)
     }
 
     /// Streams a remote file to disk; `progress` gets the bytes done so far.
     pub async fn download(&self, remote: &str, local: &std::path::Path, progress: impl Fn(u64)) -> Result<u64, String> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        self.download_from(remote, local, 0, progress).await
+    }
+
+    /// Streams a remote file to disk from byte `offset` on, at the same place in the local file:
+    /// 0 replaces the local file, more resumes one that stopped short. An offset past the end of
+    /// either file starts over from 0. The local copy takes the remote modification time.
+    /// Returns the full size, `offset` included.
+    pub async fn download_from(&self, remote: &str, local: &std::path::Path, offset: u64, progress: impl Fn(u64)) -> Result<u64, String> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
         let mut source = self.session.open(remote).await.map_err(|error| error.to_string())?;
-        let mut target = tokio::fs::File::create(local).await.map_err(|error| error.to_string())?;
+        let attrs = source.metadata().await.map_err(|error| error.to_string())?;
+        let modified = attrs.mtime;
+        let have = if offset > 0 { tokio::fs::metadata(local).await.map(|meta| meta.len()).ok() } else { None };
+        let offset = if have.is_some_and(|have| offset <= have) && attrs.size.is_none_or(|size| offset <= size) { offset } else { 0 };
+        let mut target = if offset == 0 { tokio::fs::File::create(local).await } else { tokio::fs::OpenOptions::new().write(true).open(local).await }.map_err(|error| error.to_string())?;
+        if offset > 0 {
+            // Anything past `offset` is not known to match the remote file: it comes again.
+            target.set_len(offset).await.map_err(|error| error.to_string())?;
+            source.seek(std::io::SeekFrom::Start(offset)).await.map_err(|error| error.to_string())?;
+            target.seek(std::io::SeekFrom::Start(offset)).await.map_err(|error| error.to_string())?;
+        }
         let mut buffer = vec![0u8; 256 * 1024];
-        let mut done = 0u64;
+        let mut done = offset;
         loop {
             let read = source.read(&mut buffer).await.map_err(|error| error.to_string())?;
             if read == 0 {
@@ -567,6 +837,10 @@ impl Sftp {
             progress(done);
         }
         target.flush().await.map_err(|error| error.to_string())?;
+        if let Some(seconds) = modified {
+            let file = target.into_std().await;
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds.into())).map_err(|error| error.to_string())?;
+        }
         Ok(done)
     }
 
@@ -575,7 +849,8 @@ impl Sftp {
     }
 
     /// Sends a local file from byte `offset` on, writing it at the same place in the remote file:
-    /// 0 replaces the remote file, more resumes one that stopped short. Returns the full size sent.
+    /// 0 replaces the remote file, more resumes one that stopped short. The remote copy takes the
+    /// local modification time. Returns the full size sent.
     pub async fn upload_from(&self, local: &std::path::Path, remote: &str, offset: u64, progress: impl Fn(u64)) -> Result<u64, String> {
         use russh_sftp::protocol::OpenFlags;
         use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -602,6 +877,14 @@ impl Sftp {
             progress(done);
         }
         target.shutdown().await.map_err(|error| error.to_string())?;
+        let meta = source.metadata().await.map_err(|error| error.to_string())?;
+        let modified = meta.modified().map_err(|error| error.to_string())?;
+        let seconds = |time: std::time::SystemTime| time.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
+        let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+        attrs.mtime = Some(seconds(modified));
+        attrs.atime = Some(seconds(meta.accessed().unwrap_or(modified)));
+        // Some servers refuse to set times (a file owned by another user); the bytes arrived all the same.
+        let _ = self.session.set_metadata(remote, attrs).await;
         Ok(done)
     }
 
@@ -613,25 +896,52 @@ impl Sftp {
         if directory { self.session.remove_dir(path).await } else { self.session.remove_file(path).await }.map_err(|error| error.to_string())
     }
 
-    /// Deletes a folder and everything inside it, each folder once it is empty.
-    pub async fn remove_all(&self, path: &str) -> Result<(), String> {
-        let mut stack = vec![(path.to_owned(), false)];
+    /// Deletes a folder and everything inside it, each folder once it is empty. Links are removed
+    /// themselves, never what they point to. What cannot go is passed over and reported; the
+    /// folders holding it stay.
+    pub async fn remove_all(&self, path: &str) -> Result<WalkOutcome, String> {
+        let mut outcome = WalkOutcome::default();
+        if self.is_link(path).await? {
+            let removed = self.session.remove_file(path).await.map_err(|error| error.to_string());
+            outcome.record(path, removed);
+            return Ok(outcome);
+        }
+        let root = if path == "/" { path } else { path.trim_end_matches('/') };
+        let mut kept = std::collections::HashSet::new();
+        let mut stack = vec![(root.to_owned(), false)];
         while let Some((dir, emptied)) = stack.pop() {
             if emptied {
-                self.session.remove_dir(&dir).await.map_err(|error| error.to_string())?;
+                if !kept.contains(&dir) {
+                    let removed = self.session.remove_dir(&dir).await.map_err(|error| error.to_string());
+                    if !outcome.record(&dir, removed) {
+                        keep_above(&mut kept, root, &dir);
+                    }
+                }
                 continue;
             }
             stack.push((dir.clone(), true));
-            for entry in self.list(&dir).await? {
-                let child = format!("{}/{}", dir.trim_end_matches('/'), entry.name);
-                if entry.directory {
+            let entries = match self.entries(&dir).await {
+                Ok(entries) => entries,
+                Err(error) => {
+                    keep_above(&mut kept, root, &dir);
+                    kept.insert(dir.clone());
+                    outcome.failed.push((dir, error));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let child = child_path(&dir, &entry.name);
+                if entry.directory && entry.link.is_none() {
                     stack.push((child, false));
                 } else {
-                    self.session.remove_file(&child).await.map_err(|error| error.to_string())?;
+                    let removed = self.session.remove_file(&child).await.map_err(|error| error.to_string());
+                    if !outcome.record(&child, removed) {
+                        keep_above(&mut kept, root, &child);
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(outcome)
     }
 
     /// Makes an empty file; fails when something already has that name.
@@ -651,6 +961,111 @@ impl Sftp {
         let mut attrs = russh_sftp::protocol::FileAttributes::empty();
         attrs.permissions = Some(mode & 0o7777);
         self.session.set_metadata(path, attrs).await.map_err(|error| error.to_string())
+    }
+
+    async fn is_link(&self, path: &str) -> Result<bool, String> {
+        Ok(self.session.symlink_metadata(path).await.map_err(|error| error.to_string())?.file_type().is_symlink())
+    }
+
+    /// `chmod` of a folder and everything below it, each item, `path` itself included, only when
+    /// `scope` takes it. Links are neither changed nor followed, one at `path` neither: a `chmod`
+    /// of a link changes what it points to. A folder changes before it is opened when the new
+    /// mode lets its owner in, so one that could not be read can be now; after its contents
+    /// otherwise, so a mode that shuts it does not stop the walk. What fails is passed over and
+    /// reported.
+    pub async fn chmod_recursive(&self, path: &str, mode: u32, scope: ChmodScope) -> Result<WalkOutcome, String> {
+        let root = self.session.symlink_metadata(path).await.map_err(|error| error.to_string())?.file_type();
+        let mut outcome = WalkOutcome::default();
+        if root.is_symlink() {
+            return Ok(outcome);
+        }
+        if !root.is_dir() {
+            if scope.takes(false) {
+                let changed = self.chmod(path, mode).await;
+                outcome.record(path, changed);
+            }
+            return Ok(outcome);
+        }
+        let opens = mode & 0o500 == 0o500;
+        let mut stack = vec![(path.to_owned(), false)];
+        while let Some((dir, walked)) = stack.pop() {
+            if scope.takes(true) && walked != opens {
+                let changed = self.chmod(&dir, mode).await;
+                outcome.record(&dir, changed);
+            }
+            if walked {
+                continue;
+            }
+            stack.push((dir.clone(), true));
+            let entries = match self.entries(&dir).await {
+                Ok(entries) => entries,
+                Err(error) => {
+                    outcome.failed.push((dir, error));
+                    continue;
+                }
+            };
+            for entry in entries {
+                if entry.link.is_some() {
+                    continue;
+                }
+                let child = child_path(&dir, &entry.name);
+                if entry.directory {
+                    stack.push((child, false));
+                } else if scope.takes(false) {
+                    let changed = self.chmod(&child, mode).await;
+                    outcome.record(&child, changed);
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Walks the tree under `root`, folder by folder and never through links, handing `found`
+    /// each folder walked with its matches, none as often as not, so the caller hears of
+    /// progress through empty folders too; only links whose names match are asked
+    /// what they point to. A folder below `root` that cannot be read is passed over: a search
+    /// across a tree routinely meets some. Stops at `query.limit`. Returns how many matched.
+    pub async fn search(&self, root: &str, query: &SearchQuery, mut found: impl FnMut(&str, Vec<RemoteEntry>)) -> Result<u64, String> {
+        let mut count = 0;
+        let mut queue = std::collections::VecDeque::from([root.to_owned()]);
+        while let Some(dir) = queue.pop_front() {
+            if query.limit.is_some_and(|limit| count >= limit) {
+                break;
+            }
+            let entries = match self.entries(&dir).await {
+                Ok(entries) => entries,
+                Err(error) if dir == root => return Err(error),
+                Err(_) => continue,
+            };
+            let mut named = Vec::new();
+            for entry in entries {
+                if entry.directory && entry.link.is_none() {
+                    queue.push_back(child_path(&dir, &entry.name));
+                }
+                if query.named(&entry) {
+                    named.push(entry);
+                }
+            }
+            self.resolve_links(&dir, &mut named).await;
+            let mut matches: Vec<RemoteEntry> = named.into_iter().filter(|entry| query.fits(entry)).collect();
+            if let Some(limit) = query.limit {
+                matches.truncate((limit - count) as usize);
+            }
+            count += matches.len() as u64;
+            found(&dir, matches);
+        }
+        Ok(count)
+    }
+}
+
+/// Marks the folders between `path` and `root`, `root` included, as kept: what they hold could
+/// not all be deleted.
+fn keep_above(kept: &mut std::collections::HashSet<String>, root: &str, path: &str) {
+    let mut path = path;
+    while path.len() > root.len() {
+        let Some((parent, _)) = path.rsplit_once('/') else { break };
+        kept.insert(parent.to_owned());
+        path = parent;
     }
 }
 
@@ -676,6 +1091,10 @@ mod tests {
         agent: bool,
         /// The agents it started, to check when they end.
         agents: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+        /// SFTP channels allowed per connection, as OpenSSH's `MaxSessions`; None for any.
+        sftp_limit: Option<usize>,
+        /// SFTP channels this connection started: each connection gets its own copy.
+        sftp_started: usize,
     }
 
     impl server::Server for Echo {
@@ -725,7 +1144,9 @@ mod tests {
             self.shells.lock().unwrap().retain(|id| *id != channel);
             let stream = self.channels.lock().unwrap().remove(&channel);
             match (name, stream) {
+                ("sftp", Some(_)) if self.sftp_limit.is_some_and(|limit| self.sftp_started >= limit) => session.channel_failure(channel)?,
                 ("sftp", Some(stream)) => {
+                    self.sftp_started += 1;
                     session.channel_success(channel)?;
                     let files = self.files.clone();
                     tokio::spawn(russh_sftp::server::run(stream.into_stream(), SftpServer { files, handles: Default::default(), next: 0 }));
@@ -813,18 +1234,31 @@ mod tests {
     }
 
     async fn serve_agents(agent: bool) -> (u16, Arc<Mutex<Vec<(u32, u32)>>>, String, Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>) {
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let agents: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
+        let (port, fingerprint) = listen(Echo { sizes: sizes.clone(), shells: Arc::default(), channels: Arc::default(), files: Arc::default(), agent, agents: agents.clone(), sftp_limit: None, sftp_started: 0 }).await;
+        (port, sizes, fingerprint, agents)
+    }
+
+    /// A server for the SFTP tests, with `sftp_limit` SFTP channels per connection: its port and
+    /// its files.
+    async fn serve_files(sftp_limit: Option<usize>) -> (u16, Arc<Mutex<MemoryFs>>) {
+        let files: Arc<Mutex<MemoryFs>> = Arc::default();
+        let (port, _) = listen(Echo { sizes: Arc::default(), shells: Arc::default(), channels: Arc::default(), files: files.clone(), agent: false, agents: Arc::default(), sftp_limit, sftp_started: 0 }).await;
+        (port, files)
+    }
+
+    /// Runs `server` on a free port: the port and the host key's fingerprint.
+    async fn listen(mut echo: Echo) -> (u16, String) {
         let key = crate::keys::load(&crate::keys::generate_ed25519("server").unwrap().0, None).unwrap();
         let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
         let config = Arc::new(server::Config { keys: vec![key], ..Default::default() });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let sizes = Arc::new(Mutex::new(Vec::new()));
-        let agents: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
-        let mut server = Echo { sizes: sizes.clone(), shells: Arc::default(), channels: Arc::default(), files: Arc::default(), agent, agents: agents.clone() };
         tokio::spawn(async move {
-            let _ = server.run_on_socket(config, &listener).await;
+            let _ = echo.run_on_socket(config, &listener).await;
         });
-        (port, sizes, fingerprint, agents)
+        (port, fingerprint)
     }
 
     struct Answer {

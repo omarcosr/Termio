@@ -1,4 +1,4 @@
-import { Column, CommandPalette, Modal, Pressable, Row, Scroll, Text, TitleBar, type CommandItem, clipboard, viewport, Flyout } from "@tarve/core";
+import { Column, CommandPalette, Modal, Pressable, Row, Scroll, Text, TitleBar, Tooltip, type CommandItem, clipboard, viewport, Flyout } from "@tarve/core";
 import {
   activate,
   closePane,
@@ -34,8 +34,11 @@ import {
 import type { DragEndEvent } from "@tarve/core";
 import { Glyph, type IconId } from "../ui/icons";
 import { ANDROID, touch, Action, compact, dialogWidth, IconAction, mono, TextField, Hint, Label } from "../ui/kit";
+import { byUse, noteCommand } from "../state/commands";
+import { shortcutText, type ShortcutAction } from "../state/shortcuts";
 import { color, font, radius, labels } from "../ui/tokens";
 import { cancelPath, closeFileMenu, FileOverlays, Files } from "./Files";
+import { closeBookmarks } from "./Bookmarks";
 import { HostKeyPrompt } from "./HostKeyPrompt";
 import { closeImport, Hosts, QuickConnect, quickBar, address as hostAddress, matches as hostMatches } from "./Hosts";
 import { closeNewKey, Keychain, KnownHosts } from "./Keychain";
@@ -47,6 +50,11 @@ import { Settings } from "./Settings";
 import { Audit, AuditButton } from "./Audit";
 import { Forwards } from "./Forwards";
 import { t } from "../i18n";
+
+/** The keys of an action as `shortcut()` in main.tsx reads them here, from the configured bindings; none where they cannot fire. */
+export function chord(action: ShortcutAction): string | undefined {
+  return shortcutText(action, ui.active !== "home");
+}
 
 const statusTone: Record<SessionStatus, string> = {
   connecting: color.warn,
@@ -134,7 +142,7 @@ function TabButton({ tab }: { tab: Tab }) {
         {tab.kind === "files" ? <Glyph name="folder" size={13} color={active ? color.accent : color.muted} /> : <Row style={{ width: 6, height: 6, radius: 3, background: tabTone(tab) }} />}
       </Row>
       <Text id={tabNodeId(tab.id, "title")} size={12.5} weight={active ? 600 : 500} color={active ? color.text : color.muted} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", flex: 1, minWidth: 0 }}>{title}</Text>
-      <IconAction icon="x" size={22} label={t("Close {title}", { title })} focusable={false} onClick={() => closeTab(tab.id)} />
+      <IconAction id={`tab-${tab.id}-close`} icon="x" size={22} label={t("Close {title}", { title })} focusable={false} onClick={() => closeTab(tab.id)} />
     </Pressable>
   );
 }
@@ -370,7 +378,7 @@ function TabSwitcher() {
         <Text size={13.5} weight={active ? 650 : 500} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{title}</Text>
         {detail ? <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{detail}</Text> : null}
       </Column>
-      {onClose ? <IconAction icon="x" size={40} label={t("Close {title}", { title })} onClick={onClose} /> : null}
+      {onClose ? <IconAction id={`switcher-close-${key}`} icon="x" size={40} label={t("Close {title}", { title })} onClick={onClose} /> : null}
     </Pressable>
   );
   const where = (tab: Tab) => {
@@ -525,7 +533,7 @@ function Sidebar() {
       <NavItem view="forwards" icon="route" label={t("Forwarding")} count={ui.hosts.reduce((sum, host) => sum + (host.data.forwards?.length ?? 0), 0)} collapsed={collapsed} />
       <NavItem view="sync" icon="cloud" label={t("Sync")} collapsed={collapsed} />
       <Column flex={1} />
-      <SideAction icon="search" label={t("Commands")} hint="Ctrl K" collapsed={collapsed} onClick={() => { ui.paletteOpen = true; ui.paletteQuery = ""; }} />
+      <SideAction icon="search" label={t("Commands")} hint={chord("palette")} collapsed={collapsed} onClick={() => { ui.paletteOpen = true; ui.paletteQuery = ""; }} />
       <SideAction icon="lock" label={t("Lock vault")} collapsed={collapsed} onClick={lockVault} />
       <SideAction icon={collapsed ? "panelOpen" : "panelClose"} label={collapsed ? t("Expand sidebar") : t("Collapse sidebar")} collapsed={collapsed} onClick={toggleSidebar} />
     </Column>
@@ -658,19 +666,27 @@ function StatusBar({ info, panes }: { info: SessionInfo; panes: number }) {
         </Row>
       ) : null}
       {narrow ? null : info.forwards.map(forward => (
-        <Row key={forward.label} gap={5} align="center">
-          <Glyph name="route" size={12} color={forward.ok ? color.ok : color.danger} />
-          <Text size={11.5} color={color.faint} style={mono}>{forward.label.split(":")[0]!}</Text>
-        </Row>
+        <Tooltip
+          key={forward.label}
+          id={`tip:forward-${info.session}-${forward.label}`}
+          side="top"
+          trigger={
+            <Row gap={5} align="center">
+              <Glyph name="route" size={12} color={forward.ok ? color.ok : color.danger} />
+              <Text size={11.5} color={color.faint} style={mono}>{forward.label.split(":")[0]!}</Text>
+            </Row>
+          }
+          content={forward.ok ? t("Port forward {label} is active", { label: forward.label }) : t("Port forward {label} failed: {error}", { label: forward.label, error: forward.message ?? "" })}
+        />
       ))}
       <Row flex={1} style={{ minWidth: 0 }} />
       {info.size && !narrow ? <Text size={11.5} color={color.faint} style={mono}>{info.size}</Text> : null}
-      {narrow ? null : <IconAction icon="columns" size={24} label={t("Split right")} onClick={() => split("row")} />}
-      {narrow ? null : <IconAction icon="rows" size={24} label={t("Split down")} onClick={() => split("column")} />}
+      {narrow ? null : <IconAction id={`pane-${info.session}-split-right`} icon="columns" size={24} label={t("Split right")} onClick={() => split("row")} />}
+      {narrow ? null : <IconAction id={`pane-${info.session}-split-down`} icon="rows" size={24} label={t("Split down")} onClick={() => split("column")} />}
       {info.host && info.transport === "ssh" && !ANDROID ? <AgentChip hostId={info.host} session={info.session} /> : null}
       {info.host ? <AuditButton hostId={info.host} /> : null}
-      {info.host ? <IconAction icon="folder" size={24} label={t("Open files")} onClick={() => openFiles(info.host!)} /> : null}
-      {panes > 1 ? <IconAction icon="x" size={24} label={t("Close pane")} onClick={() => closePane(info.session)} /> : null}
+      {info.host ? <IconAction id={`pane-${info.session}-files`} icon="folder" size={24} label={t("Open files")} onClick={() => openFiles(info.host!)} /> : null}
+      {panes > 1 ? <IconAction id={`pane-${info.session}-close`} icon="x" size={24} label={t("Close pane")} onClick={() => closePane(info.session)} /> : null}
     </Row>
   );
 }
@@ -763,12 +779,12 @@ function Palette() {
     ...(audit ? ui.hosts.filter(host => host !== here).map(host => ({ value: `audit:${host.id}`, label: t("Security audit of {name}", { name: host.data.name }), keywords: [host.data.address, "security", "scan", "cve"], group: t("Security") })) : []),
     ...(terminal ? ui.snippets.map(snippet => ({ value: `snippet:${snippet.id}`, label: t("Run {name}", { name: snippet.data.name }), keywords: [snippet.data.command], group: t("Snippets") })) : []),
     ...(terminal ? ui.snippets.map(snippet => ({ value: `broadcast:${snippet.id}`, label: t("Run {name} in every pane", { name: snippet.data.name }), keywords: [snippet.data.command, "broadcast"], group: t("Snippets") })) : []),
-    { value: "new-host", label: t("New host"), group: t("Actions"), shortcut: "Ctrl N" },
-    { value: "local", label: t("New local terminal"), group: t("Actions"), shortcut: "Ctrl Shift T" },
-    ...(terminal ? [{ value: "split-right", label: t("Split right"), group: t("Actions"), shortcut: "Ctrl Shift D" }, { value: "split-down", label: t("Split down"), group: t("Actions"), shortcut: "Ctrl Shift E" }] : []),
+    { value: "new-host", label: t("New host"), group: t("Actions"), shortcut: chord("new-host") },
+    { value: "local", label: t("New local terminal"), group: t("Actions"), shortcut: chord("local") },
+    ...(terminal ? [{ value: "split-right", label: t("Split right"), group: t("Actions"), shortcut: chord("split-right") }, { value: "split-down", label: t("Split down"), group: t("Actions"), shortcut: chord("split-down") }] : []),
     { value: "sync", label: t("Sync now"), group: t("Actions") },
     ...(compact() ? [] : [{ value: "sidebar", label: ui.appearance.sidebarCollapsed ? t("Expand sidebar") : t("Collapse sidebar"), group: t("Actions") }]),
-    { value: "lock", label: t("Lock vault"), group: t("Actions"), shortcut: "Ctrl L" },
+    { value: "lock", label: t("Lock vault"), group: t("Actions"), shortcut: chord("lock") },
   ];
   // Keyboard shortcuts mean nothing on a phone.
   if (touch()) for (const item of items) delete item.shortcut;
@@ -777,7 +793,7 @@ function Palette() {
       id="palette"
       open={ui.paletteOpen}
       query={ui.paletteQuery}
-      items={items}
+      items={byUse(items)}
       placeholder={t("Connect, open files, run a snippet")}
       emptyText={t("Nothing found")}
       width={dialogWidth(540)}
@@ -785,6 +801,7 @@ function Palette() {
       onQueryChange={query => { ui.paletteQuery = query; }}
       onSelect={value => {
         ui.paletteOpen = false;
+        void noteCommand(value);
         const [kind, id] = value.split(/:(.*)/s) as [string, string | undefined];
         if (kind === "connect") return connect(id!);
         if (kind === "files") return openFiles(id!);
@@ -828,6 +845,7 @@ function TitleActions() {
 export function handleBack(): boolean {
   if (ui.fault) { dismissFault(); return true; }
   if (closeFileMenu()) return true;
+  if (closeBookmarks()) return true;
   if (switcherOpen) { switcherOpen = false; return true; }
   if (newMenuOpen) { newMenuOpen = false; newMenuQuery = ""; return true; }
   if (ui.paletteOpen) { ui.paletteOpen = false; return true; }

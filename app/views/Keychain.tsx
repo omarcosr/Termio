@@ -90,9 +90,9 @@ export function Keychain() {
                 <Text size={12} color={color.muted} style={{ ...mono, userSelect: "text", whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{key.data.fingerprint}</Text>
               </Column>
               {compact()
-                ? <IconAction icon="copy" label={t("Copy public key")} onClick={() => copy(key.data.public, t("Public key"))} />
+                ? <IconAction id={`key-${key.id}-copy`} icon="copy" label={t("Copy public key")} onClick={() => copy(key.data.public, t("Public key"))} />
                 : <Action icon="copy" label={t("Copy public key")} onClick={() => copy(key.data.public, t("Public key"))} />}
-              <IconAction icon="trash" label={t("Delete {name}", { name: key.data.name })} onClick={() => removeRecord(key.id)} />
+              <IconAction id={`key-${key.id}-delete`} icon="trash" label={t("Delete {name}", { name: key.data.name })} onClick={() => removeRecord(key.id)} />
             </Row>
           ))}
           {ui.keys.length === 0 && !draft.open ? <Text size={13} color={color.faint}>{t("No keys yet.")}</Text> : null}
@@ -119,7 +119,7 @@ export function KnownHosts() {
                 <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{`${known.data.algorithm}  ${known.data.fingerprint}`}</Text>
               </Column>
               {compact() ? null : <Text size={11.5} color={color.faint}>{relativeTime(known.updated)}</Text>}
-              <IconAction icon="trash" label={t("Forget this key")} onClick={() => removeRecord(known.id)} />
+              <IconAction id={`known-${known.id}-forget`} icon="trash" label={t("Forget this key")} onClick={() => removeRecord(known.id)} />
             </Row>
           ))}
           {ui.known.length === 0 ? <Row style={{ padding: 12 }}><Text size={13} color={color.faint}>{t("None yet: they appear after your first connection.")}</Text></Row> : null}

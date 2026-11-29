@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use termio_sync::{R2Config, R2Store};
 use termio_transport::agent::AgentShell;
-use termio_transport::ssh::{Auth, Forward, HostKey, Sftp, SshShell, Target, Verifier, runtime};
+use termio_transport::ssh::{Auth, ChmodScope, Forward, HostKey, RemoteEntry, SearchQuery, Sftp, SshShell, Target, Verifier, runtime};
 use termio_vault::{Record, Vault};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
@@ -677,7 +677,8 @@ pub fn call(operation: &str, request: &Value) -> Option<Result<Value, String>> {
         .inspect(|_| sync_in_background()),
         "agent.install" => text(request, "host").and_then(|host| install_agent(host.to_owned())),
         "audit.run" => text(request, "host").and_then(|host| run_audit(host.to_owned())),
-        sftp if sftp.starts_with("sftp.") => sftp_call(sftp, request),
+        sftp if sftp.starts_with("sftp.") => sftp_logged(sftp, request),
+        edit if edit.starts_with("edit.") => crate::watch::call(edit, request),
         // A local file's size and modification time (seconds), to compare with a remote one.
         "file.stat" => text(request, "path").and_then(|path| {
             let meta = std::fs::metadata(path).map_err(|error| error.to_string())?;
@@ -733,29 +734,39 @@ fn sftp_session(id: u64) -> Result<Arc<Sftp>, String> {
     SFTP.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).get(&id).cloned().ok_or_else(|| "that file browser is closed".to_owned())
 }
 
-/// The SFTP jobs still running, by request, so `sftp.cancel` can stop one.
-static JOBS: Mutex<Option<HashMap<u64, tokio::task::AbortHandle>>> = Mutex::new(None);
+/// A running SFTP job: the file browser it belongs to, and the handle that stops it.
+struct Job {
+    browser: u64,
+    task: tokio::task::AbortHandle,
+}
 
-fn jobs() -> MutexGuard<'static, Option<HashMap<u64, tokio::task::AbortHandle>>> {
+/// The SFTP jobs still running, by request, so `sftp.cancel` can stop one and `sftp.close` all of a browser's.
+static JOBS: Mutex<Option<HashMap<u64, Job>>> = Mutex::new(None);
+
+fn jobs() -> MutexGuard<'static, Option<HashMap<u64, Job>>> {
     JOBS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Runs an SFTP job off the UI thread; its outcome arrives as `sftp.result` with `request`.
-fn sftp_job<F>(request: u64, job: impl FnOnce() -> F + Send + 'static)
+/// Runs an SFTP job of file browser `browser` off the UI thread; its outcome arrives as
+/// `sftp.result` with `request`.
+fn sftp_job<F>(browser: u64, request: u64, job: impl FnOnce() -> F + Send + 'static)
 where
     F: std::future::Future<Output = Result<Value, String>> + Send + 'static,
 {
     // Held across the spawn: a job that ends at once still finds its handle there to remove.
     let mut running = jobs();
     let task = runtime().spawn(async move {
-        let event = match job().await {
+        let outcome = job().await;
+        // Before the handle goes: `sftp_logged` takes a job without one as already logged.
+        log_end(request, &outcome);
+        let event = match outcome {
             Ok(value) => json!({ "type": "sftp.result", "request": request, "ok": true, "value": value }),
             Err(error) => json!({ "type": "sftp.result", "request": request, "ok": false, "error": error }),
         };
         jobs().get_or_insert_with(HashMap::new).remove(&request);
         events::emit(event);
     });
-    running.get_or_insert_with(HashMap::new).insert(request, task.abort_handle());
+    running.get_or_insert_with(HashMap::new).insert(request, Job { browser, task: task.abort_handle() });
 }
 
 /// The Linux agent binary that ships with the app: `TERMIO_AGENT_BINARY`, else `agent/` next to
@@ -871,6 +882,66 @@ fn run_audit(host: String) -> Result<Value, String> {
     Ok(json!({}))
 }
 
+/// A logged request: its file browser, the operation and what it acts on.
+type Logged = (u64, String, Value);
+
+/// The SFTP requests whose end is still to be logged.
+static LOGGED: Mutex<Option<HashMap<u64, Logged>>> = Mutex::new(None);
+
+fn logged() -> MutexGuard<'static, Option<HashMap<u64, Logged>>> {
+    LOGGED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
+/// Runs a file browser's SFTP request with its start and its outcome in that browser's protocol
+/// log, as `sftp.log` events. Requests without a browser and a request number (open, close,
+/// cancel) are not logged here.
+fn sftp_logged(operation: &str, request: &Value) -> Result<Value, String> {
+    let (Some(id), Some(job)) = (request["id"].as_u64(), request["request"].as_u64()) else { return sftp_call(operation, request) };
+    let op = operation.trim_start_matches("sftp.").to_owned();
+    let detail: serde_json::Map<String, Value> = ["path", "remote", "local", "from", "to", "mode", "offset"]
+        .into_iter()
+        .filter_map(|field| request.get(field).filter(|value| !value.is_null()).map(|value| (field.to_owned(), value.clone())))
+        .collect();
+    let detail = Value::Object(detail);
+    events::emit(json!({ "type": "sftp.log", "id": id, "request": job, "op": op, "state": "start", "time": now_ms(), "detail": detail }));
+    logged().get_or_insert_with(HashMap::new).insert(job, (id, op, detail));
+    let result = sftp_call(operation, request);
+    // Ended already: refused before a job started, or answered at once without one.
+    if result.is_err() || !jobs().get_or_insert_with(HashMap::new).contains_key(&job) {
+        log_end(job, &result);
+    }
+    result
+}
+
+/// Logs how a logged request ended: the bytes moved, the entries listed or found, the items
+/// changed, or the error.
+fn log_end(request: u64, outcome: &Result<Value, String>) {
+    let Some((id, op, detail)) = logged().get_or_insert_with(HashMap::new).remove(&request) else { return };
+    let mut event = json!({ "type": "sftp.log", "id": id, "request": request, "op": op, "time": now_ms(), "detail": detail });
+    match outcome {
+        Ok(value) => {
+            event["state"] = json!("ok");
+            for field in ["bytes", "count", "changed"] {
+                if let Some(number) = value.get(field) {
+                    event[field] = number.clone();
+                }
+            }
+            if let Some(entries) = value.as_array() {
+                event["count"] = json!(entries.len());
+            }
+        }
+        Err(error) => {
+            event["state"] = json!(if error == "cancelled" { "cancelled" } else { "error" });
+            event["message"] = json!(error);
+        }
+    }
+    events::emit(event);
+}
+
 fn sftp_call(operation: &str, request: &Value) -> Result<Value, String> {
     let id = request["id"].as_u64().unwrap_or(0);
     let job = request["request"].as_u64().unwrap_or(0);
@@ -899,22 +970,59 @@ fn sftp_call(operation: &str, request: &Value) -> Result<Value, String> {
         }
         "sftp.close" => {
             SFTP.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).remove(&id);
+            // Its jobs stop with it: a transfer left running would go on writing a file the
+            // host's next browser resumes.
+            let owned: Vec<u64> = jobs().get_or_insert_with(HashMap::new).iter().filter(|(_, running)| running.browser == id).map(|(job, _)| *job).collect();
+            for job in owned {
+                cancel_job(job);
+            }
+            Ok(json!({}))
+        }
+        "sftp.queue.load" => {
+            let host = text(request, "host")?;
+            Ok(json!({ "transfers": load_queue(&queue_file())?.remove(host).unwrap_or_else(|| json!([])) }))
+        }
+        "sftp.queue.save" => {
+            let host = text(request, "host")?;
+            // Saves come from the UI thread (as the app closes) and the worker: held across the
+            // write, the newest one seen per host is never undone by an older one landing late.
+            let mut newest = QUEUE_SEQ.lock().unwrap_or_else(|p| p.into_inner());
+            let seen = newest.get_or_insert_with(HashMap::new).entry(host.to_owned()).or_insert(0);
+            let seq = request["seq"].as_u64().unwrap_or(0);
+            if seq >= *seen {
+                save_queue(&queue_file(), host, request["transfers"].clone())?;
+                *seen = seq;
+            }
             Ok(json!({}))
         }
         "sftp.list" => {
             let (sftp, dir) = (sftp_session(id)?, path("path")?);
-            sftp_job(job, move || async move {
+            sftp_job(id, job, move || async move {
                 let entries = sftp.list(&dir).await?;
-                Ok(json!(entries.into_iter().map(|entry| json!({ "name": entry.name, "directory": entry.directory, "size": entry.size, "modified": entry.modified, "mode": entry.mode })).collect::<Vec<_>>()))
+                Ok(json!(entries.into_iter().map(entry_json).collect::<Vec<_>>()))
+            });
+            Ok(json!({}))
+        }
+        // Finds names under a folder; matches arrive as `sftp.found` while it runs, `sftp.cancel`
+        // stops it. `limited`: it stopped at `limit`, and there may be more.
+        "sftp.search" => {
+            let (sftp, root) = (sftp_session(id)?, path("path")?);
+            let query = search_query(request);
+            sftp_job(id, job, move || async move {
+                let mut batch = FoundBatch::new(job, events::emit);
+                let count = sftp.search(&root, &query, |dir, entries| batch.add(dir, entries, std::time::Instant::now())).await?;
+                // Its last matches and its end go out before the result.
+                drop(batch);
+                Ok(json!({ "count": count, "limited": query.limit.is_some_and(|limit| count >= limit) }))
             });
             Ok(json!({}))
         }
         "sftp.download" | "sftp.upload" => {
             let (sftp, remote, local) = (sftp_session(id)?, path("remote")?, PathBuf::from(path("local")?));
             let upload = operation == "sftp.upload";
-            // An upload that resumes: the bytes the remote file already has are not sent again.
+            // A transfer that resumes: the bytes the target already has are not sent again.
             let offset = request["offset"].as_u64().unwrap_or(0);
-            sftp_job(job, move || async move {
+            sftp_job(id, job, move || async move {
                 let last = std::sync::Mutex::new(std::time::Instant::now());
                 let progress = |done: u64| {
                     let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
@@ -923,52 +1031,173 @@ fn sftp_call(operation: &str, request: &Value) -> Result<Value, String> {
                         events::emit(json!({ "type": "sftp.progress", "request": job, "done": done }));
                     }
                 };
-                let bytes = if upload { sftp.upload_from(&local, &remote, offset, progress).await? } else { sftp.download(&remote, &local, progress).await? };
+                let bytes = if upload { sftp.upload_from(&local, &remote, offset, progress).await? } else { sftp.download_from(&remote, &local, offset, progress).await? };
                 Ok(json!({ "bytes": bytes }))
             });
             Ok(json!({}))
         }
         "sftp.mkdir" => {
             let (sftp, dir) = (sftp_session(id)?, path("path")?);
-            sftp_job(job, move || async move { sftp.mkdir(&dir).await.map(|_| json!({})) });
+            sftp_job(id, job, move || async move { sftp.mkdir(&dir).await.map(|_| json!({})) });
             Ok(json!({}))
         }
         "sftp.remove" => {
             let (sftp, target) = (sftp_session(id)?, path("path")?);
             let directory = request["directory"].as_bool().unwrap_or(false);
             let recursive = request["recursive"].as_bool().unwrap_or(false);
-            sftp_job(job, move || async move {
-                if directory && recursive { sftp.remove_all(&target).await } else { sftp.remove(&target, directory).await }.map(|_| json!({}))
+            sftp_job(id, job, move || async move {
+                // What could not go is listed in the error; the rest is gone.
+                if directory && recursive { sftp.remove_all(&target).await.and_then(|outcome| outcome.into_result()).map(|_| ()) } else { sftp.remove(&target, directory).await }.map(|_| json!({}))
             });
             Ok(json!({}))
         }
         "sftp.touch" => {
             let (sftp, target) = (sftp_session(id)?, path("path")?);
-            sftp_job(job, move || async move { sftp.create_new(&target).await.map(|_| json!({})) });
+            sftp_job(id, job, move || async move { sftp.create_new(&target).await.map(|_| json!({})) });
             Ok(json!({}))
         }
-        // Stops a running job; its `sftp.result` then reports it cancelled.
         "sftp.cancel" => {
-            let cancelled = request["target"].as_u64().ok_or("missing target")?;
-            if let Some(task) = jobs().get_or_insert_with(HashMap::new).remove(&cancelled) {
-                task.abort();
-                events::emit(json!({ "type": "sftp.result", "request": cancelled, "ok": false, "error": "cancelled" }));
-            }
+            cancel_job(request["target"].as_u64().ok_or("missing target")?);
             Ok(json!({}))
         }
         "sftp.rename" => {
             let (sftp, from, to) = (sftp_session(id)?, path("from")?, path("to")?);
-            sftp_job(job, move || async move { sftp.rename(&from, &to).await.map(|_| json!({})) });
+            sftp_job(id, job, move || async move { sftp.rename(&from, &to).await.map(|_| json!({})) });
             Ok(json!({}))
         }
         "sftp.chmod" => {
             let (sftp, target) = (sftp_session(id)?, path("path")?);
             let mode = request["mode"].as_u64().filter(|mode| *mode <= 0o7777).ok_or("missing mode")? as u32;
-            sftp_job(job, move || async move { sftp.chmod(&target, mode).await.map(|_| json!({})) });
+            let scope = chmod_scope(request)?;
+            sftp_job(id, job, move || async move {
+                match scope {
+                    Some(scope) => sftp.chmod_recursive(&target, mode, scope).await.and_then(|outcome| outcome.into_result()).map(|changed| json!({ "changed": changed })),
+                    None => sftp.chmod(&target, mode).await.map(|_| json!({ "changed": 1 })),
+                }
+            });
             Ok(json!({}))
         }
         _ => Err(format!("unknown op '{operation}'")),
     }
+}
+
+/// An entry as the UI gets it; `link` is null for anything but a symbolic link.
+fn entry_json(entry: RemoteEntry) -> Value {
+    json!({ "name": entry.name, "directory": entry.directory, "size": entry.size, "modified": entry.modified, "mode": entry.mode, "link": entry.link, "owner": entry.owner, "group": entry.group })
+}
+
+/// A search's matches on their way to the UI as `sftp.found` events. The first goes at once,
+/// then at most one event per `FOUND_EVERY`, each redrawing the results; the clock is checked
+/// at every folder walked, so matches never wait on a walk through empty folders. Dropped, as
+/// the search ends or is cancelled, it sends what it holds with `done`: a stopped search keeps
+/// what it found, and the UI knows no more is coming.
+struct FoundBatch<E: FnMut(Value)> {
+    request: u64,
+    emit: E,
+    matches: Vec<Value>,
+    sent: Option<std::time::Instant>,
+}
+
+const FOUND_EVERY: std::time::Duration = std::time::Duration::from_millis(200);
+
+impl<E: FnMut(Value)> FoundBatch<E> {
+    fn new(request: u64, emit: E) -> Self {
+        Self { request, emit, matches: Vec::new(), sent: None }
+    }
+
+    fn add(&mut self, dir: &str, entries: Vec<RemoteEntry>, now: std::time::Instant) {
+        self.matches.extend(entries.into_iter().map(|entry| found_json(dir, entry)));
+        if !self.matches.is_empty() && self.sent.is_none_or(|sent| now.duration_since(sent) >= FOUND_EVERY) {
+            self.send(false);
+            self.sent = Some(now);
+        }
+    }
+
+    fn send(&mut self, done: bool) {
+        (self.emit)(json!({ "type": "sftp.found", "request": self.request, "found": std::mem::take(&mut self.matches), "done": done }));
+    }
+}
+
+impl<E: FnMut(Value)> Drop for FoundBatch<E> {
+    fn drop(&mut self) {
+        self.send(true);
+    }
+}
+
+/// An entry a search found, with the folder it is in.
+fn found_json(dir: &str, entry: RemoteEntry) -> Value {
+    let mut value = entry_json(entry);
+    value["dir"] = json!(dir);
+    value
+}
+
+/// `recursive` of `sftp.chmod`: `files`, `folders` or `all` below a folder; absent for the item alone.
+fn chmod_scope(request: &Value) -> Result<Option<ChmodScope>, String> {
+    match request.get("recursive").and_then(Value::as_str) {
+        None => Ok(None),
+        Some("files") => Ok(Some(ChmodScope::Files)),
+        Some("folders") => Ok(Some(ChmodScope::Folders)),
+        Some("all") => Ok(Some(ChmodScope::All)),
+        Some(other) => Err(format!("unknown recursive '{other}'")),
+    }
+}
+
+/// `sftp.search`: `pattern`, and optionally `minSize`/`maxSize` in bytes, `after`/`before` in
+/// seconds since the epoch and the most matches wanted, `limit`.
+fn search_query(request: &Value) -> SearchQuery {
+    SearchQuery {
+        pattern: request["pattern"].as_str().unwrap_or("").trim().to_owned(),
+        min_size: request["minSize"].as_u64(),
+        max_size: request["maxSize"].as_u64(),
+        after: request["after"].as_u64(),
+        before: request["before"].as_u64(),
+        limit: request["limit"].as_u64(),
+    }
+}
+
+/// The newest `sftp.queue.save` written per host.
+static QUEUE_SEQ: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+/// Stops a running job; its `sftp.result` then reports it cancelled.
+fn cancel_job(request: u64) {
+    let running = jobs().get_or_insert_with(HashMap::new).remove(&request);
+    if let Some(running) = running {
+        running.task.abort();
+        log_end(request, &Err("cancelled".to_owned()));
+        events::emit(json!({ "type": "sftp.result", "request": request, "ok": false, "error": "cancelled" }));
+    }
+}
+
+/// The unfinished transfers of each host, kept on this device beside the vault and never synced:
+/// their local paths mean nothing on another device.
+fn queue_file() -> PathBuf {
+    path().with_file_name("transfers.json")
+}
+
+fn load_queue(file: &std::path::Path) -> Result<Map<String, Value>, String> {
+    match std::fs::read(file) {
+        // A damaged file holds no queue to go back to: start fresh, or every save would fail on it.
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Replaces the transfers kept for `host`; an empty list forgets the host.
+fn save_queue(file: &std::path::Path, host: &str, transfers: Value) -> Result<(), String> {
+    let mut queues = load_queue(file)?;
+    if transfers.as_array().is_some_and(|list| !list.is_empty()) {
+        queues.insert(host.to_owned(), transfers);
+    } else {
+        queues.remove(host);
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    // Written aside and renamed over: a crash mid-write leaves the previous queue, not half of one.
+    let partial = file.with_extension("json.new");
+    std::fs::write(&partial, Value::Object(queues).to_string()).map_err(|error| error.to_string())?;
+    std::fs::rename(&partial, file).map_err(|error| error.to_string())
 }
 
 fn sync_settings(config: &R2Config) -> Value {
@@ -988,6 +1217,58 @@ mod tests {
 
     fn ok(operation: &str, request: Value) -> Value {
         call(operation, &request).expect("a known op").unwrap_or_else(|error| panic!("{operation}: {error}"))
+    }
+
+    #[test]
+    fn unfinished_transfers_are_kept_per_host_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("termio-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("transfers.json");
+        assert!(load_queue(&file).unwrap().is_empty(), "no file yet: nothing to restore");
+        let web = json!([{ "direction": "down", "remote": "/srv/a.iso", "local": "C:\\dl\\a.iso", "total": 10 }]);
+        save_queue(&file, "web", web.clone()).unwrap();
+        save_queue(&file, "db", json!([{ "direction": "up", "remote": "/b", "local": "b" }])).unwrap();
+        let queues = load_queue(&file).unwrap();
+        assert_eq!(queues["web"], web);
+        assert_eq!(queues.len(), 2, "each host keeps its own list");
+        save_queue(&file, "db", json!([])).unwrap();
+        assert_eq!(load_queue(&file).unwrap().keys().collect::<Vec<_>>(), ["web"], "an empty list forgets the host");
+        std::fs::write(&file, b"{\"web\": [tru").unwrap();
+        assert!(load_queue(&file).unwrap().is_empty(), "a damaged file restores nothing");
+        save_queue(&file, "db", json!([{ "direction": "up", "remote": "/b", "local": "b" }])).unwrap();
+        assert_eq!(load_queue(&file).unwrap().keys().collect::<Vec<_>>(), ["db"], "and saving starts it fresh");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A closed browser's transfers stop: none goes on writing a file its host's next browser resumes.
+    #[test]
+    fn closing_a_browser_stops_its_jobs_and_only_its_own() {
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let (browser, other) = (u64::MAX - 100, u64::MAX - 101);
+        let (mine, theirs) = (u64::MAX - 20, u64::MAX - 21);
+        let stopped = Arc::new(AtomicBool::new(false));
+        for (job, owner) in [(mine, browser), (theirs, other)] {
+            let guard = (job == mine).then(|| Dropped(stopped.clone()));
+            sftp_job(owner, job, move || async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+                Ok(json!({}))
+            });
+        }
+        ok("sftp.close", json!({ "id": browser }));
+        assert!(!jobs().get_or_insert_with(HashMap::new).contains_key(&mine));
+        assert!(jobs().get_or_insert_with(HashMap::new).contains_key(&theirs), "another browser's job goes on");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stopped.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the job never stopped");
+            std::thread::yield_now();
+        }
+        ok("sftp.cancel", json!({ "target": theirs }));
     }
 
     #[test]
@@ -1040,5 +1321,82 @@ mod tests {
         ok("vault.unlock", json!({ "password": "long enough" }));
         assert_eq!(ok("records.list", json!({ "kind": "host" }))["records"][0]["data"]["name"], "production");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chmod_and_search_requests_read_their_options() {
+        assert_eq!(chmod_scope(&json!({ "mode": 0o755 })), Ok(None), "no recursion: the item alone");
+        assert_eq!(chmod_scope(&json!({ "recursive": "files" })), Ok(Some(ChmodScope::Files)));
+        assert_eq!(chmod_scope(&json!({ "recursive": "folders" })), Ok(Some(ChmodScope::Folders)));
+        assert_eq!(chmod_scope(&json!({ "recursive": "all" })), Ok(Some(ChmodScope::All)));
+        assert!(chmod_scope(&json!({ "recursive": "everything" })).is_err());
+        let query = search_query(&json!({ "pattern": " *.log ", "minSize": 10, "before": 1_700_000_000, "limit": 1000 }));
+        assert_eq!(query, SearchQuery { pattern: "*.log".into(), min_size: Some(10), max_size: None, after: None, before: Some(1_700_000_000), limit: Some(1000) });
+    }
+
+    #[test]
+    fn entries_tell_the_ui_about_links_and_owners() {
+        let entry = |link: Option<&str>| RemoteEntry { name: "www".into(), directory: true, size: 0, modified: 1, mode: 0o777, link: link.map(str::to_owned), owner: "ana".into(), group: "staff".into() };
+        let linked = entry_json(entry(Some("/srv/www")));
+        assert_eq!((&linked["link"], &linked["owner"], &linked["group"], &linked["directory"]), (&json!("/srv/www"), &json!("ana"), &json!("staff"), &json!(true)));
+        assert!(entry_json(entry(None))["link"].is_null());
+        let found = found_json("/srv", entry(None));
+        assert_eq!((&found["dir"], &found["name"]), (&json!("/srv"), &json!("www")), "a match says which folder it is in");
+    }
+
+    #[test]
+    fn search_matches_go_out_at_once_then_in_batches_and_none_are_lost_when_it_stops() {
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let record = {
+            let sent = sent.clone();
+            move |event: Value| sent.lock().unwrap().push(event)
+        };
+        let entry = |name: &str| RemoteEntry { name: name.into(), directory: false, size: 0, modified: 0, mode: 0, link: None, owner: String::new(), group: String::new() };
+        let names = |event: &Value| event["found"].as_array().unwrap().iter().map(|found| found["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let start = std::time::Instant::now();
+        let after = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut batch = FoundBatch::new(9, record);
+        batch.add("/a", vec![], after(0));
+        assert!(sent.lock().unwrap().is_empty(), "nothing found, nothing sent");
+        batch.add("/a", vec![entry("one")], after(0));
+        assert_eq!(sent.lock().unwrap().iter().map(names).collect::<Vec<_>>(), [["one"]], "the first match goes at once");
+        batch.add("/b", vec![entry("two")], after(50));
+        batch.add("/c", vec![], after(100));
+        assert_eq!(sent.lock().unwrap().len(), 1, "then they wait for the next tick");
+        batch.add("/d", vec![], after(250));
+        assert_eq!(names(&sent.lock().unwrap()[1]), ["two"], "an empty folder walked past the tick sends what waits");
+        batch.add("/e", vec![entry("three")], after(300));
+        // As a cancelled job drops it.
+        drop(batch);
+        let sent = sent.lock().unwrap();
+        assert_eq!((names(&sent[2]), &sent[2]["done"], &sent[2]["request"]), (vec!["three".to_owned()], &json!(true), &json!(9)), "a stop sends what was held, and the end");
+        assert!(sent[..2].iter().all(|event| event["done"] == json!(false)));
+    }
+
+    /// A search runs as a job like a transfer: `sftp.cancel` stops it where it is.
+    #[test]
+    fn a_cancelled_sftp_job_stops_running() {
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let stopped = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(stopped.clone());
+        let request = u64::MAX - 7;
+        sftp_job(0, request, move || async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+            Ok(json!({}))
+        });
+        assert!(jobs().get_or_insert_with(HashMap::new).contains_key(&request));
+        ok("sftp.cancel", json!({ "target": request }));
+        assert!(!jobs().get_or_insert_with(HashMap::new).contains_key(&request));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stopped.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the job never stopped");
+            std::thread::yield_now();
+        }
     }
 }

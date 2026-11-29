@@ -274,7 +274,7 @@ export function AuditChip({ hostId }: { hostId: string }) {
 export function AuditButton({ hostId, size = 24 }: { hostId: string; size?: number }) {
   if (!ui.auditSettings.enabled) return null;
   if (ui.audits[hostId] || ui.auditRuns[hostId]?.state === "running") return <AuditChip hostId={hostId} />;
-  return <IconAction icon="shield" size={size} label={t("Security audit of this server")} onClick={() => { ui.auditOpen = hostId; }} />;
+  return <IconAction id={`audit-${hostId}-${size}`} icon="shield" size={size} label={t("Security audit of this server")} onClick={() => { ui.auditOpen = hostId; }} />;
 }
 
 /** The audit in the host editor: what the last run found and the way to the full report. */

@@ -8,6 +8,32 @@ struct MemoryFs {
     dirs: std::collections::BTreeSet<String>,
     /// Permission bits set with SETSTAT; the default otherwise.
     modes: std::collections::BTreeMap<String, u32>,
+    /// Modification times set with SETSTAT; the default otherwise.
+    times: std::collections::BTreeMap<String, u32>,
+    /// Symbolic links: their path, and the absolute path they point to.
+    links: std::collections::BTreeMap<String, String>,
+    /// Directory handles opened and not closed yet.
+    open_dirs: usize,
+    /// Listings of a `slow` folder started.
+    slow_reads: usize,
+}
+
+/// Names the test server refuses to delete or change, as a file owned by someone else.
+const LOCKED: &str = "/locked";
+
+impl MemoryFs {
+    /// The path a link points to, else the path itself.
+    fn follow(&self, path: String) -> String {
+        self.links.get(&path).cloned().unwrap_or(path)
+    }
+}
+
+fn link_attrs(target: &str) -> FileAttributes {
+    let mut attrs = FileAttributes::empty();
+    attrs.permissions = Some(0o120777);
+    attrs.size = Some(target.len() as u64);
+    attrs.mtime = Some(1_600_000_000);
+    attrs
 }
 
 struct SftpServer {
@@ -22,15 +48,13 @@ fn ok(id: u32) -> Status {
     Status { id, status_code: StatusCode::Ok, error_message: "ok".into(), language_tag: "en".into() }
 }
 
-fn attrs(directory: bool, size: u64) -> FileAttributes {
-    attrs_with(directory, size, None)
-}
-
-fn attrs_with(directory: bool, size: u64, mode: Option<u32>) -> FileAttributes {
+fn attrs_with(directory: bool, size: u64, mode: Option<u32>, mtime: Option<u32>) -> FileAttributes {
     let mut attrs = FileAttributes::empty();
     attrs.permissions = Some(if directory { 0o040000 | mode.unwrap_or(0o755) } else { 0o100000 | mode.unwrap_or(0o644) });
     attrs.size = Some(size);
-    attrs.mtime = Some(1_700_000_000);
+    attrs.mtime = Some(mtime.unwrap_or(1_700_000_000));
+    // Ids on the wire; the names only reach the client in the long name.
+    (attrs.uid, attrs.gid, attrs.user, attrs.group) = (Some(1000), Some(50), Some("termio".into()), Some("staff".into()));
     attrs
 }
 
@@ -51,9 +75,17 @@ impl russh_sftp::server::Handler for SftpServer {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<SftpHandle, Self::Error> {
-        if !self.files.lock().unwrap().dirs.contains(&path) {
+        let mut fs = self.files.lock().unwrap();
+        let path = fs.follow(path);
+        if !fs.dirs.contains(&path) {
             return Err(StatusCode::NoSuchFile);
         }
+        // Its owner can open it only with read and execute.
+        if fs.modes.get(&path).is_some_and(|mode| mode & 0o500 != 0o500) {
+            return Err(StatusCode::PermissionDenied);
+        }
+        fs.open_dirs += 1;
+        drop(fs);
         self.next += 1;
         let handle = format!("d{}", self.next);
         self.handles.insert(handle.clone(), (path, false));
@@ -66,12 +98,23 @@ impl russh_sftp::server::Handler for SftpServer {
             return Err(StatusCode::Eof);
         }
         *listed = true;
+        // A folder slow to list, to cancel a listing half-way.
+        if path.ends_with("/slow") {
+            self.files.lock().unwrap().slow_reads += 1;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
         let prefix = format!("{path}/");
         let fs = self.files.lock().unwrap();
         let child = |full: &String| full.strip_prefix(&prefix).filter(|rest| !rest.contains('/')).map(str::to_owned);
         let mode = |full: &String| fs.modes.get(full).copied();
-        let mut files: Vec<File> = fs.dirs.iter().filter_map(|dir| child(dir).map(|name| File::new(name, attrs_with(true, 0, mode(dir))))).collect();
-        files.extend(fs.files.iter().filter_map(|(file, data)| child(file).map(|name| File::new(name, attrs_with(false, data.len() as u64, mode(file))))));
+        let time = |full: &String| fs.times.get(full).copied();
+        let mut files: Vec<File> = fs.dirs.iter().filter_map(|dir| child(dir).map(|name| File::new(name, attrs_with(true, 0, mode(dir), time(dir))))).collect();
+        files.extend(fs.files.iter().filter_map(|(file, data)| child(file).map(|name| File::new(name, attrs_with(false, data.len() as u64, mode(file), time(file))))));
+        files.extend(fs.links.iter().filter_map(|(link, target)| child(link).map(|name| File::new(name, link_attrs(target)))));
+        // A server that sends no long names: the client only has the ids.
+        for file in files.iter_mut().filter(|file| file.filename.starts_with("bare")) {
+            file.longname.clear();
+        }
         Ok(Name { id, files })
     }
 
@@ -115,20 +158,38 @@ impl russh_sftp::server::Handler for SftpServer {
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        self.handles.remove(&handle);
+        if self.handles.remove(&handle).is_some() && handle.starts_with('d') {
+            self.files.lock().unwrap().open_dirs -= 1;
+        }
         Ok(ok(id))
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
         let fs = self.files.lock().unwrap();
+        let path = fs.follow(path);
+        let time = fs.times.get(&path).copied();
+        let mode = fs.modes.get(&path).copied();
         if fs.dirs.contains(&path) {
-            return Ok(Attrs { id, attrs: attrs(true, 0) });
+            return Ok(Attrs { id, attrs: attrs_with(true, 0, mode, time) });
         }
-        fs.files.get(&path).map(|data| Attrs { id, attrs: attrs(false, data.len() as u64) }).ok_or(StatusCode::NoSuchFile)
+        fs.files.get(&path).map(|data| Attrs { id, attrs: attrs_with(false, data.len() as u64, mode, time) }).ok_or(StatusCode::NoSuchFile)
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        if let Some(target) = self.files.lock().unwrap().links.get(&path) {
+            return Ok(Attrs { id, attrs: link_attrs(target) });
+        }
         self.stat(id, path).await
+    }
+
+    async fn readlink(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        let target = self.files.lock().unwrap().links.get(&path).cloned().ok_or(StatusCode::NoSuchFile)?;
+        Ok(Name { id, files: vec![File::dummy(target)] })
+    }
+
+    async fn symlink(&mut self, id: u32, link: String, target: String) -> Result<Status, Self::Error> {
+        self.files.lock().unwrap().links.insert(link, target);
+        Ok(ok(id))
     }
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
@@ -142,7 +203,14 @@ impl russh_sftp::server::Handler for SftpServer {
     }
 
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
-        self.files.lock().unwrap().files.remove(&path).map(|_| ok(id)).ok_or(StatusCode::NoSuchFile)
+        let mut fs = self.files.lock().unwrap();
+        if path.ends_with(LOCKED) {
+            return Err(StatusCode::PermissionDenied);
+        }
+        if fs.links.remove(&path).is_some() {
+            return Ok(ok(id));
+        }
+        fs.files.remove(&path).map(|_| ok(id)).ok_or(StatusCode::NoSuchFile)
     }
 
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
@@ -156,11 +224,18 @@ impl russh_sftp::server::Handler for SftpServer {
 
     async fn setstat(&mut self, id: u32, path: String, attrs: FileAttributes) -> Result<Status, Self::Error> {
         let mut fs = self.files.lock().unwrap();
+        let path = fs.follow(path);
         if !fs.files.contains_key(&path) && !fs.dirs.contains(&path) {
             return Err(StatusCode::NoSuchFile);
         }
+        if path.ends_with(LOCKED) && attrs.permissions.is_some() {
+            return Err(StatusCode::PermissionDenied);
+        }
         if let Some(mode) = attrs.permissions {
-            fs.modes.insert(path, mode & 0o7777);
+            fs.modes.insert(path.clone(), mode & 0o7777);
+        }
+        if let Some(mtime) = attrs.mtime {
+            fs.times.insert(path, mtime);
         }
         Ok(ok(id))
     }
@@ -223,6 +298,56 @@ fn sftp_lists_uploads_downloads_and_renames() {
 }
 
 #[test]
+fn sftp_resumes_downloads_and_keeps_modification_times() {
+    let (port, _, _) = runtime().block_on(serve());
+    let verifier: Arc<dyn Verifier> = Arc::new(Answer { trust: true, asked: Mutex::new(Vec::new()) });
+    let dir = std::env::temp_dir().join(format!("termio-sftp-times-{port}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("source.bin");
+    let payload: Vec<u8> = (0..600_000u32).map(|n| (n * 13) as u8).collect();
+    std::fs::write(&local, &payload).unwrap();
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::File::options().write(true).open(&local).unwrap().set_modified(stamp).unwrap();
+    let modified = |path: &std::path::Path| std::fs::metadata(path).unwrap().modified().unwrap();
+    runtime().block_on(async {
+        let sftp = Sftp::connect(&target(port, "secret"), verifier).await.unwrap();
+        sftp.mkdir("/home/termio").await.unwrap();
+        sftp.upload(&local, "/home/termio/source.bin", |_| {}).await.unwrap();
+        let listing = sftp.list("/home/termio").await.unwrap();
+        assert_eq!(listing[0].modified, 1_600_000_000, "the upload keeps the local modification time");
+
+        let whole = dir.join("whole.bin");
+        sftp.download("/home/termio/source.bin", &whole, |_| {}).await.unwrap();
+        assert_eq!(std::fs::read(&whole).unwrap(), payload);
+        assert_eq!(modified(&whole), stamp, "the download keeps the remote modification time");
+
+        // A download that stopped short: the bytes it has stay, the rest comes from where it stopped.
+        let partial = dir.join("partial.bin");
+        let mut start = payload[..250_000].to_vec();
+        start.extend_from_slice(b"bytes written after the cut");
+        std::fs::write(&partial, &start).unwrap();
+        let first = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let total = sftp.download_from("/home/termio/source.bin", &partial, 250_000, |done| { first.fetch_min(done, Ordering::SeqCst); }).await.unwrap();
+        assert_eq!(total, payload.len() as u64);
+        assert!(first.load(Ordering::SeqCst) > 250_000, "progress counts from where it resumed");
+        assert_eq!(std::fs::read(&partial).unwrap(), payload);
+        assert_eq!(modified(&partial), stamp);
+
+        // An offset past the local file would leave a gap of zeros: it starts over instead.
+        let short = dir.join("short.bin");
+        std::fs::write(&short, &payload[..1000]).unwrap();
+        assert_eq!(sftp.download_from("/home/termio/source.bin", &short, 5000, |_| {}).await.unwrap(), payload.len() as u64);
+        assert_eq!(std::fs::read(&short).unwrap(), payload);
+        // So does one past the remote file: a longer local file of something else is not kept.
+        let stale = dir.join("stale.bin");
+        std::fs::write(&stale, vec![7u8; payload.len() + 50_000]).unwrap();
+        assert_eq!(sftp.download_from("/home/termio/source.bin", &stale, payload.len() as u64 + 10, |_| {}).await.unwrap(), payload.len() as u64);
+        assert_eq!(std::fs::read(&stale).unwrap(), payload);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn sftp_makes_empty_files_and_deletes_folders_with_their_contents() {
     let (port, _, _) = runtime().block_on(serve());
     let verifier: Arc<dyn Verifier> = Arc::new(Answer { trust: true, asked: Mutex::new(Vec::new()) });
@@ -240,6 +365,223 @@ fn sftp_makes_empty_files_and_deletes_folders_with_their_contents() {
         sftp.remove_all("/home/termio/site").await.unwrap();
         assert!(sftp.list("/home/termio").await.unwrap().is_empty());
     });
+}
+
+#[test]
+fn sftp_lists_links_with_their_targets_and_owners() {
+    let (port, _, _) = runtime().block_on(serve());
+    let verifier: Arc<dyn Verifier> = Arc::new(Answer { trust: true, asked: Mutex::new(Vec::new()) });
+    runtime().block_on(async {
+        let sftp = Sftp::connect(&target(port, "secret"), verifier).await.unwrap();
+        for dir in ["/home/termio", "/srv", "/srv/www"] {
+            sftp.mkdir(dir).await.unwrap();
+        }
+        for file in ["/srv/www/index.html", "/home/termio/notes.txt", "/home/termio/bare.txt"] {
+            sftp.create_new(file).await.unwrap();
+        }
+        sftp.session.write("/home/termio/notes.txt", b"hello").await.unwrap();
+        sftp.chmod("/home/termio/notes.txt", 0o600).await.unwrap();
+        sftp.session.symlink("/home/termio/www", "/srv/www").await.unwrap();
+        sftp.session.symlink("/home/termio/latest", "/home/termio/notes.txt").await.unwrap();
+        sftp.session.symlink("/home/termio/gone", "/home/termio/missing").await.unwrap();
+        let listing = sftp.list("/home/termio").await.unwrap();
+        let shape: Vec<(&str, bool, Option<&str>)> = listing.iter().map(|entry| (entry.name.as_str(), entry.directory, entry.link.as_deref())).collect();
+        assert_eq!(shape, [
+            ("www", true, Some("/srv/www")),
+            ("bare.txt", false, None),
+            ("gone", false, Some("/home/termio/missing")),
+            ("latest", false, Some("/home/termio/notes.txt")),
+            ("notes.txt", false, None),
+        ], "a link to a folder sorts with the folders; a broken one stays a file");
+        assert_eq!(listing[3].size, 5, "a link to a file has the file's size");
+        assert_eq!((listing[0].mode, listing[3].mode), (0o755, 0o600), "and the mode a chmod of it changes, not the link's own");
+        let owners =|name: &str| listing.iter().find(|entry| entry.name == name).map(|entry| (entry.owner.as_str(), entry.group.as_str())).unwrap();
+        assert_eq!(owners("notes.txt"), ("termio", "staff"), "names from the long name");
+        assert_eq!(owners("bare.txt"), ("1000", "50"), "the ids without one");
+        let inside: Vec<String> = sftp.list("/home/termio/www").await.unwrap().into_iter().map(|entry| entry.name).collect();
+        assert_eq!(inside, ["index.html"], "a link to a folder opens as that folder");
+        assert_eq!(sftp.remove_all("/home/termio/www").await.unwrap(), WalkOutcome { done: 1, failed: Vec::new() });
+        assert!(sftp.list("/home/termio").await.unwrap().iter().all(|entry| entry.name != "www"), "the link is gone");
+        assert_eq!(sftp.list("/srv/www").await.unwrap().len(), 1, "what it pointed to is not deleted");
+    });
+}
+
+#[test]
+fn with_one_sftp_channel_listings_still_work_with_numeric_owners() {
+    let (port, _) = runtime().block_on(serve_files(Some(1)));
+    let verifier: Arc<dyn Verifier> = Arc::new(Answer { trust: true, asked: Mutex::new(Vec::new()) });
+    runtime().block_on(async {
+        let sftp = Sftp::connect(&target(port, "secret"), verifier).await.expect("one channel is enough");
+        sftp.mkdir("/home/termio").await.unwrap();
+        sftp.create_new("/home/termio/notes.txt").await.unwrap();
+        sftp.session.symlink("/home/termio/latest", "/home/termio/notes.txt").await.unwrap();
+        let listing = sftp.list("/home/termio").await.unwrap();
+        let shape: Vec<(&str, Option<&str>)> = listing.iter().map(|entry| (entry.name.as_str(), entry.link.as_deref())).collect();
+        assert_eq!(shape, [("latest", Some("/home/termio/notes.txt")), ("notes.txt", None)]);
+        assert_eq!((listing[1].owner.as_str(), listing[1].group.as_str()), ("1000", "50"), "no long names on the one channel");
+    });
+}
+
+#[test]
+fn a_listing_dropped_half_way_closes_its_directory() {
+    let (port, files) = runtime().block_on(serve_files(None));
+    let verifier: Arc<dyn Verifier> = Arc::new(Answer { trust: true, asked: Mutex::new(Vec::new()) });
+    let sftp = Arc::new(runtime().block_on(Sftp::connect(&target(port, "secret"), verifier)).unwrap());
+    runtime().block_on(async {
+        sftp.mkdir("/home/termio").await.unwrap();
+        sftp.mkdir("/home/termio/slow").await.unwrap();
+    });
+    let listing = {
+        let sftp = sftp.clone();
+        runtime().spawn(async move { sftp.list("/home/termio/slow").await })
+    };
+    // Reading means the client has the handle: the cancel comes after it is known.
+    wait_for("the listing to start reading", || files.lock().unwrap().slow_reads == 1);
+    listing.abort();
+    wait_for("the directory to be closed", || files.lock().unwrap().open_dirs == 0);
+}
+
+#[test]
+fn remove_all_deletes_links_inside_not_what_they_point_to_and_goes_past_failures() {
+    let (port, _) = runtime().block_on(serve_files(None));
+    let verifier: Arc<dyn Verifier> = Arc::new(Answer { trust: true, asked: Mutex::new(Vec::new()) });
+    runtime().block_on(async {
+        let sftp = Sftp::connect(&target(port, "secret"), verifier).await.unwrap();
+        for dir in ["/home/termio", "/home/termio/site", "/home/termio/site/sub", "/srv", "/srv/www"] {
+            sftp.mkdir(dir).await.unwrap();
+        }
+        for file in ["/srv/www/index.html", "/home/termio/site/a.txt", "/home/termio/site/sub/b.txt", "/home/termio/site/sub/locked"] {
+            sftp.create_new(file).await.unwrap();
+        }
+        sftp.session.symlink("/home/termio/site/shared", "/srv/www").await.unwrap();
+        let outcome = sftp.remove_all("/home/termio/site").await.unwrap();
+        assert_eq!(outcome.failed.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["/home/termio/site/sub/locked"]);
+        assert_eq!(outcome.done, 3, "a.txt, the link and b.txt");
+        let names = async |dir: &str| sftp.list(dir).await.unwrap().into_iter().map(|entry| entry.name).collect::<Vec<_>>();
+        assert_eq!(names("/home/termio/site").await, ["sub"], "the folders holding what stayed stay");
+        assert_eq!(names("/home/termio/site/sub").await, ["locked"]);
+        assert_eq!(names("/srv/www").await, ["index.html"], "a link's folder keeps what it holds");
+        assert!(outcome.into_result().unwrap_err().contains("/home/termio/site/sub/locked"));
+    });
+}
+
+#[test]
+fn recursive_chmod_changes_only_the_files_or_folders_asked_and_never_follows_links() {
+    let (port, files) = runtime().block_on(serve_files(None));
+    let verifier: Arc<dyn Verifier> = Arc::new(Answer { trust: true, asked: Mutex::new(Vec::new()) });
+    runtime().block_on(async {
+        let sftp = Sftp::connect(&target(port, "secret"), verifier).await.unwrap();
+        for dir in ["/home/termio", "/home/termio/site", "/home/termio/site/css", "/srv"] {
+            sftp.mkdir(dir).await.unwrap();
+        }
+        for file in ["/home/termio/site/index.html", "/home/termio/site/css/main.css", "/home/termio/site/locked", "/srv/secret.txt"] {
+            sftp.create_new(file).await.unwrap();
+        }
+        sftp.session.symlink("/home/termio/site/data", "/srv").await.unwrap();
+        let mode = |path: &str| files.lock().unwrap().modes.get(path).copied();
+        let failed = |outcome: &WalkOutcome| outcome.failed.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>();
+        let locked = vec!["/home/termio/site/locked".to_owned()];
+
+        let outcome = sftp.chmod_recursive("/home/termio/site", 0o750, ChmodScope::Folders).await.unwrap();
+        assert_eq!((outcome.done, failed(&outcome)), (2, vec![]));
+        assert_eq!((mode("/home/termio/site"), mode("/home/termio/site/css"), mode("/home/termio/site/css/main.css")), (Some(0o750), Some(0o750), None));
+
+        let outcome = sftp.chmod_recursive("/home/termio/site", 0o600, ChmodScope::Files).await.unwrap();
+        assert_eq!((outcome.done, failed(&outcome)), (2, locked.clone()), "one failure does not stop the rest");
+        assert_eq!((mode("/home/termio/site"), mode("/home/termio/site/css/main.css"), mode("/home/termio/site/index.html")), (Some(0o750), Some(0o600), Some(0o600)));
+        assert_eq!((mode("/srv"), mode("/srv/secret.txt")), (None, None), "a link inside is not followed");
+
+        // Picked items follow the scope too; a link picked is not followed.
+        assert_eq!(sftp.chmod_recursive("/home/termio/site/index.html", 0o640, ChmodScope::Folders).await.unwrap(), WalkOutcome::default());
+        assert_eq!(sftp.chmod_recursive("/home/termio/site/index.html", 0o640, ChmodScope::Files).await.unwrap().done, 1);
+        assert_eq!(mode("/home/termio/site/index.html"), Some(0o640));
+        assert_eq!(sftp.chmod_recursive("/home/termio/site/data", 0o700, ChmodScope::All).await.unwrap(), WalkOutcome::default());
+        assert_eq!(mode("/srv"), None);
+
+        // A folder that cannot be opened now is changed first, then opened.
+        sftp.chmod("/home/termio/site/css", 0o000).await.unwrap();
+        let outcome = sftp.chmod_recursive("/home/termio/site", 0o755, ChmodScope::All).await.unwrap();
+        assert_eq!((outcome.done, failed(&outcome)), (4, locked.clone()));
+        assert_eq!(mode("/home/termio/site/css/main.css"), Some(0o755));
+        // A mode that shuts folders changes them after what they hold.
+        let outcome = sftp.chmod_recursive("/home/termio/site", 0o644, ChmodScope::All).await.unwrap();
+        assert_eq!((outcome.done, failed(&outcome)), (4, locked));
+        assert_eq!((mode("/home/termio/site"), mode("/home/termio/site/css"), mode("/home/termio/site/css/main.css")), (Some(0o644), Some(0o644), Some(0o644)));
+        assert!(sftp.chmod_recursive("/home/termio/missing", 0o700, ChmodScope::All).await.is_err());
+    });
+}
+
+#[test]
+fn search_finds_names_under_a_folder_with_size_and_date_conditions() {
+    let (port, _, _) = runtime().block_on(serve());
+    let verifier: Arc<dyn Verifier> = Arc::new(Answer { trust: true, asked: Mutex::new(Vec::new()) });
+    runtime().block_on(async {
+        let sftp = Sftp::connect(&target(port, "secret"), verifier).await.unwrap();
+        for dir in ["/home/termio", "/home/termio/logs", "/home/termio/logs/2024"] {
+            sftp.mkdir(dir).await.unwrap();
+        }
+        for (file, size) in [("/home/termio/logs/app.log", 100), ("/home/termio/logs/old.log", 10), ("/home/termio/logs/notes.txt", 1), ("/home/termio/logs/2024/jan.log", 500)] {
+            sftp.create_new(file).await.unwrap();
+            sftp.session.write(file, &vec![b'x'; size]).await.unwrap();
+        }
+        let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+        attrs.mtime = Some(1_600_000_000);
+        sftp.session.set_metadata("/home/termio/logs/2024/jan.log", attrs).await.unwrap();
+        // A link back up the tree: followed, the walk would never end.
+        sftp.session.symlink("/home/termio/logs/up", "/home/termio").await.unwrap();
+        let search = async |query: SearchQuery| {
+            let mut found = Vec::new();
+            let count = sftp.search("/home/termio", &query, |dir, entries| found.push((dir.to_owned(), entries.into_iter().map(|entry| entry.name).collect::<Vec<_>>()))).await.unwrap();
+            assert_eq!(count as usize, found.iter().map(|(_, names)| names.len()).sum::<usize>());
+            found.retain(|(_, names)| !names.is_empty());
+            found
+        };
+        let mut walked = Vec::new();
+        sftp.search("/home/termio", &SearchQuery { pattern: "nothing like it".into(), ..Default::default() }, |dir, entries| walked.push((dir.to_owned(), entries.len()))).await.unwrap();
+        assert_eq!(walked, [("/home/termio".to_owned(), 0), ("/home/termio/logs".to_owned(), 0), ("/home/termio/logs/2024".to_owned(), 0)], "every folder walked is reported, matches or not");
+        let pattern = |pattern: &str| SearchQuery { pattern: pattern.into(), ..Default::default() };
+        let owned = |found: &[(&str, &[&str])]| found.iter().map(|(dir, names)| (dir.to_string(), names.iter().map(|name| name.to_string()).collect::<Vec<_>>())).collect::<Vec<_>>();
+
+        assert_eq!(search(pattern("*.log")).await, owned(&[("/home/termio/logs", &["app.log", "old.log"]), ("/home/termio/logs/2024", &["jan.log"])]));
+        assert_eq!(search(pattern("APP")).await, owned(&[("/home/termio/logs", &["app.log"])]), "no wildcard: any name containing it, any case");
+        assert_eq!(search(pattern("20?4")).await, owned(&[("/home/termio/logs", &["2024"])]), "folders match by name");
+        assert_eq!(search(SearchQuery { min_size: Some(50), ..pattern("") }).await, owned(&[("/home/termio/logs", &["app.log"]), ("/home/termio/logs/2024", &["jan.log"])]), "a size leaves folders out");
+        assert_eq!(search(SearchQuery { max_size: Some(50), ..pattern("*.log") }).await, owned(&[("/home/termio/logs", &["old.log"])]));
+        assert_eq!(search(SearchQuery { before: Some(1_650_000_000), ..pattern("*.log") }).await, owned(&[("/home/termio/logs/2024", &["jan.log"])]));
+        assert_eq!(search(SearchQuery { after: Some(1_650_000_000), ..pattern("*.log") }).await, owned(&[("/home/termio/logs", &["app.log", "old.log"])]));
+        assert_eq!(search(SearchQuery { limit: Some(2), ..pattern("*.log") }).await, owned(&[("/home/termio/logs", &["app.log", "old.log"])]), "it stops at the limit");
+        let mut links = Vec::new();
+        sftp.search("/home/termio", &pattern("up"), |_, entries| links.extend(entries)).await.unwrap();
+        assert_eq!(links.iter().map(|entry| (entry.link.as_deref(), entry.directory)).collect::<Vec<_>>(), [(Some("/home/termio"), true)], "a link found is told where it points");
+        assert!(sftp.search("/home/termio/missing", &pattern("x"), |_, _| {}).await.is_err());
+    });
+}
+
+#[test]
+fn wildcards_match_whole_names_in_time_bounded_by_their_lengths() {
+    let matches = |pattern: &str, name: &str| SearchQuery { pattern: pattern.into(), ..Default::default() }.matches(&RemoteEntry { name: name.into(), directory: false, size: 0, modified: 0, mode: 0, link: None, owner: String::new(), group: String::new() });
+    assert!(matches("*.log", "App.LOG"));
+    assert!(!matches("*.log", "app.log.gz"));
+    assert!(matches("a?c*", "abcdef"));
+    assert!(matches("*a*b", "xaxxb"));
+    assert!(!matches("*a*b", "xaxxbx"));
+    assert!(!matches("?", ""));
+    // Every star retried at every place took exponential time here.
+    let (pattern, name): (Vec<char>, Vec<char>) = (format!("{}b", "*a".repeat(20)).chars().collect(), "a".repeat(60).chars().collect());
+    let (sender, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(wildcard(&pattern, &name)));
+    assert_eq!(answer.recv_timeout(Duration::from_secs(2)), Ok(false));
+}
+
+#[test]
+fn owners_come_from_ls_style_long_names_only() {
+    assert_eq!(long_name_owners("drwxr-xr-x    2 www-data www-data     4096 Jan  1 12:00 site", Some(4096)), Some(("www-data".into(), "www-data".into())));
+    assert_eq!(long_name_owners("-rw-r--r--+   1 ana      staff          12 Mar  3  2023 a b.txt", Some(12)), Some(("ana".into(), "staff".into())));
+    assert_eq!(long_name_owners("-rw-r--r--   1 john doe staff     12 Mar  3  2023 a.txt", Some(12)), None, "an owner with a space");
+    assert_eq!(long_name_owners("-rw-r--r--   1 john doe 1000      12 Mar  3  2023 a.txt", Some(12)), None, "a number in the size column that is not the size");
+    assert_eq!(long_name_owners("crw-rw-rw-   1 root root 1, 3 Jan  1 12:00 null", Some(0)), None);
+    assert_eq!(long_name_owners("site", None), None);
+    assert_eq!(long_name_owners("12/01/2023  10:00 AM    <DIR>  site and more words", None), None);
 }
 
 #[test]

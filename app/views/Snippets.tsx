@@ -4,6 +4,7 @@ import { Glyph } from "../ui/icons";
 import { gutter, Action, Field, Hint, IconAction, Label, mono } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
 import { t } from "../i18n";
+import { shortcutText } from "../state/shortcuts";
 
 function SnippetRow({ snippet, canRun }: { snippet: VaultRecord<SnippetData>; canRun: boolean }) {
   return (
@@ -13,10 +14,10 @@ function SnippetRow({ snippet, canRun }: { snippet: VaultRecord<SnippetData>; ca
         <Text size={13.5} weight={600} color={color.text}>{snippet.data.name}</Text>
         <Text size={12} color={color.muted} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{snippet.data.command.split("\n").join("  ⏎  ")}</Text>
       </Column>
-      {canRun ? <IconAction icon="broadcast" label={t("Run {name} in every pane", { name: snippet.data.name })} onClick={() => broadcastSnippet(snippet.id)} /> : null}
-      {canRun ? <IconAction icon="play" color={color.accent} label={t("Run {name}", { name: snippet.data.name })} onClick={() => runSnippet(snippet.id)} /> : null}
-      <IconAction icon="pencil" label={t("Edit {name}", { name: snippet.data.name })} onClick={() => editSnippet(snippet.id)} />
-      <IconAction icon="trash" label={t("Delete {name}", { name: snippet.data.name })} onClick={() => removeRecord(snippet.id)} />
+      {canRun ? <IconAction id={`snippet-${snippet.id}-broadcast`} icon="broadcast" label={t("Run {name} in every pane", { name: snippet.data.name })} onClick={() => broadcastSnippet(snippet.id)} /> : null}
+      {canRun ? <IconAction id={`snippet-${snippet.id}-run`} icon="play" color={color.accent} label={t("Run {name}", { name: snippet.data.name })} onClick={() => runSnippet(snippet.id)} /> : null}
+      <IconAction id={`snippet-${snippet.id}-edit`} icon="pencil" label={t("Edit {name}", { name: snippet.data.name })} onClick={() => editSnippet(snippet.id)} />
+      <IconAction id={`snippet-${snippet.id}-delete`} icon="trash" label={t("Delete {name}", { name: snippet.data.name })} onClick={() => removeRecord(snippet.id)} />
     </Row>
   );
 }
@@ -51,6 +52,7 @@ function Editor() {
 
 export function Snippets() {
   const canRun = activeTab()?.kind === "terminal" || ui.tabs.some(tab => tab.kind === "terminal");
+  const paletteKeys = shortcutText("palette", true);
   return (
     <Scroll flex={1}>
       <Column gap={16} style={{ padding: { top: 22, left: gutter(), right: gutter(), bottom: 28 } }}>
@@ -62,7 +64,9 @@ export function Snippets() {
           {ui.editingSnippet ? null : <Action tone="primary" icon="plus" label={t("New snippet")} onClick={() => editSnippet()} />}
         </Row>
         <Text size={13} color={color.muted} style={{ lineHeight: 1.5 }}>
-          {t("Commands you run often, synced with your vault. Run one from Ctrl K inside a terminal, or in every pane of a split at once.")}
+          {paletteKeys === undefined
+            ? t("Commands you run often, synced with your vault. Run one from the command palette inside a terminal, or in every pane of a split at once.")
+            : t("Commands you run often, synced with your vault. Run one from {keys} inside a terminal, or in every pane of a split at once.", { keys: paletteKeys })}
         </Text>
         {ui.editingSnippet ? <Editor /> : null}
         <Column gap={2} style={{ background: color.panel, radius: radius.panel, borderColor: color.line, borderWidth: 1, padding: 6 }}>

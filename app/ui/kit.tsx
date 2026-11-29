@@ -1,4 +1,4 @@
-import { Column, Input, Pressable, Row, Text, viewport, type InputType, type Style } from "@tarve/core";
+import { Column, Input, Pressable, Row, Text, Tooltip, viewport, type InputType, type Style } from "@tarve/core";
 import { Glyph, type IconId } from "./icons";
 import { color, font, radius } from "./tokens";
 import { locale, t } from "../i18n";
@@ -128,8 +128,9 @@ export function Action(props: { label: string; onClick: () => void; tone?: Tone;
   );
 }
 
-export function IconAction(props: { icon: IconId; label: string; onClick: () => void; size?: number; color?: string; focusable?: boolean; onContextMenu?: (position: { x: number; y: number }) => void }) {
-  return (
+/** `id` tells apart icons that share a label on screen (one per row): a tooltip opens by its id. */
+export function IconAction(props: { icon: IconId; label: string; onClick: () => void; size?: number; color?: string; focusable?: boolean; onContextMenu?: (position: { x: number; y: number }) => void; id?: string }) {
+  const button = (
     <Pressable
       onClick={props.onClick}
       onContextMenu={props.onContextMenu}
@@ -152,6 +153,8 @@ export function IconAction(props: { icon: IconId; label: string; onClick: () => 
       <Glyph name={props.icon} size={15} color={props.color ?? color.muted} />
     </Pressable>
   );
+  if (touch()) return button;
+  return <Tooltip id={`tip:${props.id ?? props.label}`} side="bottom" trigger={button} content={props.label} style={{ shrink: 0 }} />;
 }
 
 /** A two-option or few-option switch, for choices that fit on one line. */

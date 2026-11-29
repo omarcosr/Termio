@@ -20,6 +20,7 @@ import {
   lockVault,
   newHost,
   openLocal,
+  saveQueues,
   setRenderer,
   split,
   ui, biometrics, closeTermSearch, openTermSearch, setTermQuery, stepTermSearch, reportFault } from "./state/store";
@@ -30,12 +31,16 @@ import { forwardPointer, imeKey, sessionOfIme, sessionOfNode, touchPointer } fro
 import { touch } from "./ui/kit";
 import { applyUpdate, checkUpdates, startUpdateChecks } from "./state/updates";
 import { t } from "./i18n";
+import { actionFor, capturesKeys, recordKey } from "./state/shortcuts";
+import { settingsPage } from "./views/Settings";
 
 /**
  * Android Back with nothing left to go back from (app.onBack below) arrives as a close request:
  * the app goes to the background instead of ending, so open sessions survive.
  */
 function onCloseRequest(event: WindowCloseRequestEvent): void {
+  // The transfer queue is saved a moment after it changes; the last changes must not wait for a timer that never fires.
+  saveQueues();
   if ((process.platform as string) !== "android") return;
   event.preventDefault();
   app.moveToBackground();
@@ -96,12 +101,22 @@ if (process.env.TERMIO_SMOKE) void createVault("termio-smoke-test", "termio-smok
 app.update();
 
 /**
- * App shortcuts. Inside a terminal they all take Shift, because Ctrl+W, Ctrl+L, Ctrl+K and
- * Ctrl+N already mean something to shells and editors. Returns true when the key was used.
+ * App shortcuts, from the keys set on the Shortcuts page (state/shortcuts.ts). By default inside
+ * a terminal they all take Shift, because Ctrl+W, Ctrl+L, Ctrl+K and Ctrl+N already mean
+ * something to shells and editors. Returns true when the key was used.
  */
 function shortcut(event: KeyInput & { id: string | null }): boolean {
+  // Recording new keys: the press is the binding, so nothing else may act on it.
+  if (ui.phase === "ready" && capturesKeys(ui.settingsOpen && settingsPage() === "shortcuts")) {
+    if (event.phase === "down") void recordKey(event);
+    app.update();
+    return true;
+  }
   if (event.phase !== "down" || ui.phase !== "ready") return false;
+  // Escape with Settings open is Settings' own (closing it, ending a recording), never the pane's behind it.
+  if (ui.settingsOpen && event.key === "Escape") return true;
   const key = event.key.toLowerCase();
+  const action = actionFor(event, ui.active !== "home");
   // While its field has the focus the search bar takes the keys: Enter walks the matches, Escape
   // closes it. A click on the terminal hands the keys back to the pane, the bar staying open.
   if (ui.termSearch && event.id === "term-search") {
@@ -115,26 +130,23 @@ function shortcut(event: KeyInput & { id: string | null }): boolean {
       app.update();
       return true;
     }
-    // Everything else typed here belongs to the search field, not to the pane behind it.
-    if (!event.ctrlKey && !event.metaKey) return true;
+    // Everything else typed here belongs to the search field, not to the pane behind it, unless it is a shortcut.
+    if (!action && !event.ctrlKey && !event.metaKey) return true;
   }
-  const inTerminal = ui.active !== "home";
-  const chord = event.ctrlKey && !event.altKey && (inTerminal ? event.shiftKey : true);
-  if (event.ctrlKey && key === "tab") {
-    cycleTabs(event.shiftKey ? -1 : 1);
-    return true;
-  }
-  if (!chord) return false;
-  switch (key) {
-    case "k":
+  if (!action) return false;
+  switch (action) {
+    case "next-tab":
+    case "previous-tab":
+      cycleTabs(action === "next-tab" ? 1 : -1);
+      return true;
+    case "palette":
       ui.paletteOpen = !ui.paletteOpen;
       ui.paletteQuery = "";
       break;
-    case "t":
-      if (!event.shiftKey) return false;
+    case "local":
       openLocal();
       break;
-    case "w": {
+    case "close": {
       // Close the focused pane; the tab goes with its last one.
       const session = focusedSession();
       if (session !== undefined) closePane(session);
@@ -142,47 +154,43 @@ function shortcut(event: KeyInput & { id: string | null }): boolean {
       else return false;
       break;
     }
-    case "d":
-      if (!event.shiftKey) return false;
+    case "split-right":
       split("row");
       break;
-    case "e":
-      if (!event.shiftKey) return false;
+    case "split-down":
       split("column");
       break;
-    case "arrowleft":
-    case "arrowright":
-    case "arrowup":
-    case "arrowdown": {
+    case "pane-previous":
+    case "pane-next":
+    case "pane-previous-alt":
+    case "pane-next-alt": {
       // Move between panes of a split.
       const tab = activeTab();
-      if (!tab || tab.panes.length < 2 || !event.shiftKey) return false;
-      const step = key === "arrowleft" || key === "arrowup" ? -1 : 1;
+      if (!tab || tab.panes.length < 2) return false;
+      const step = action === "pane-previous" || action === "pane-previous-alt" ? -1 : 1;
       const index = tab.panes.indexOf(tab.focus);
       focusPane(tab.panes[(index + step + tab.panes.length) % tab.panes.length]!);
       break;
     }
-    case "f":
+    case "find":
       // Find in the focused terminal.
-      if (!event.shiftKey) return false;
       openTermSearch();
       app.focus("term-search");
       break;
-    case "l":
+    case "lock":
       lockVault();
       break;
-    case "n":
+    case "new-host":
       ui.view = "hosts";
       activate("home");
       newHost();
       break;
-    default:
-      if (/^[1-9]$/.test(key) && event.altKey === false) {
-        const index = Number(key) - 1;
-        activate(index === 0 ? "home" : ui.tabs[index - 1]?.id ?? ui.active);
-        break;
-      }
-      return false;
+    default: {
+      // tab-1 is the vault's home tab, tab-2 the first opened one.
+      const index = Number(action.slice("tab-".length)) - 1;
+      activate(index === 0 ? "home" : ui.tabs[index - 1]?.id ?? ui.active);
+      break;
+    }
   }
   app.update();
   return true;
@@ -246,4 +254,5 @@ await app.closed;
 // A native failure (GPU lost, renderer error, panic) also closes the window: app.error holds it,
 // and the process must not exit 0 as if the user had closed it.
 if (app.error) console.error("[termio] the window ended with an error:", app.error);
+saveQueues();
 process.exit(app.error ? 1 : 0);

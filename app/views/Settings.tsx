@@ -1,11 +1,13 @@
 import { Column, Modal, Pressable, Row, Scroll, Select, Text, viewport } from "@tarve/core";
 import { applyUpdate, canSelfUpdate, checkUpdates, openPage, releasePage, updates, updatesConfigured, version } from "../state/updates";
-import { AUDIT_CATEGORIES, auditCategoryOn, concurrentTransfers, defaultDownloadFolder, dialogs, saveAppearance, saveAuditSettings, saveTransferSettings, setFingerprint, ui, type Appearance } from "../state/store";
+import { AUDIT_CATEGORIES, auditCategoryOn, concurrentTransfers, defaultDownloadFolder, dialogs, saveAppearance, saveAuditSettings, saveTransferSettings, setFingerprint, refresh, ui, type Appearance } from "../state/store";
 import { Glyph, type IconId } from "../ui/icons";
-import { Action, ANDROID, compact, dialogWidth, IconAction, mono, relativeTime, Segments, TextField, WINDOWS } from "../ui/kit";
+import { Action, ANDROID, compact, dialogWidth, IconAction, mono, relativeTime, Segments, TextField, touch, WINDOWS } from "../ui/kit";
+import { clashLabel, comboText, conflicts, resetShortcut, resetShortcuts, setTerminalShift, SHORTCUTS, shortcuts, startRecording, stopRecording, worksInTabs, type ShortcutAction } from "../state/shortcuts";
 import { color, radius } from "../ui/tokens";
 import { t, type LanguageChoice } from "../i18n";
 import { CONFLICT_LABELS } from "./Files";
+import { addNameFilter, nameFilters, removeNameFilter, toggleNameFilter } from "../state/filters";
 
 /** Android ships few monospace faces; the desktop list names fonts it never has. */
 const ANDROID_FAMILIES = ["Droid Sans Mono", "Cutive Mono"];
@@ -31,13 +33,32 @@ const SHELLS = () => [
   { value: "wsl.exe", label: "WSL" },
 ];
 
-type Page = "appearance" | "terminal" | "transfers" | "security" | "about";
+type Page = "appearance" | "terminal" | "transfers" | "filters" | "shortcuts" | "security" | "about";
 let page: Page = "appearance";
 
 /** Opens Settings on a page (the UI check uses it). */
 export function openSettingsPage(next: Page): void {
   page = next;
   ui.settingsOpen = true;
+  stopRecording();
+}
+
+/** The page on screen while Settings is open. */
+export function settingsPage(): Page {
+  return page;
+}
+
+/** Closes Settings; a recording of shortcut keys ends with it. */
+export function closeSettings(): void {
+  stopRecording();
+  ui.settingsOpen = false;
+}
+
+/** The dialog's own open and close (Escape, a click outside): while keys are recorded, a close only ends the recording. */
+export function settingsOpenChange(open: boolean): void {
+  if (open) ui.settingsOpen = true;
+  else if (shortcuts.recording !== undefined) stopRecording();
+  else closeSettings();
 }
 
 const PAGES = (): { value: Page; label: string; icon: IconId }[] => [
@@ -45,6 +66,9 @@ const PAGES = (): { value: Page; label: string; icon: IconId }[] => [
   { value: "terminal", label: t("Terminal"), icon: "terminal" },
   // Android saves through the system and has no editors to hand a file to.
   ...(ANDROID ? [] : [{ value: "transfers" as const, label: t("Transfers"), icon: "folder" as const }]),
+  { value: "filters", label: t("Name filters"), icon: "funnel" },
+  // A phone has no keyboard shortcuts.
+  ...(ANDROID || touch() ? [] : [{ value: "shortcuts" as const, label: t("Shortcuts"), icon: "code" as const }]),
   { value: "security", label: t("Security"), icon: "shield" },
   { value: "about", label: t("About"), icon: "download" },
 ];
@@ -113,7 +137,7 @@ function SettingsNav({ height }: { height: number }) {
       {PAGES().map(item => {
         const active = page === item.value;
         return (
-          <Pressable key={item.value} focusable onClick={() => { page = item.value; ui.settingsOpen = true; }} style={{ direction: "row", align: "center", gap: 10, height: 34, cursor: active ? "default" : "pointer", padding: { left: 10, right: 10 }, radius: 7, background: active ? color.raised : "transparent", hover: { background: active ? color.raised : color.hover } }}>
+          <Pressable key={item.value} focusable onClick={() => openSettingsPage(item.value)} style={{ direction: "row", align: "center", gap: 10, height: 34, cursor: active ? "default" : "pointer", padding: { left: 10, right: 10 }, radius: 7, background: active ? color.raised : "transparent", hover: { background: active ? color.raised : color.hover } }}>
             <Glyph name={item.icon} size={15} color={active ? color.accent : color.muted} />
             <Text size={13} weight={active ? 600 : 500} color={active ? color.text : color.muted}>{item.label}</Text>
           </Pressable>
@@ -200,7 +224,7 @@ function TransferSettingsPage() {
       <Setting label={t("Simultaneous transfers")} hint={t("Transfers of one file browser that run at once; the rest wait in the queue.")}>
         <Segments value={String(concurrentTransfers())} options={["1", "2", "3", "4", "5"].map(value => ({ value, label: value }))} onChange={value => saveTransferSettings({ concurrent: Number(value) })} />
       </Setting>
-      <Setting label={t("Download folder")} hint={t("Empty: your Downloads folder. A file never overwrites another: a number is added to its name.")} stacked>
+      <Setting label={t("Download folder")} hint={t("Empty: your Downloads folder.")} stacked>
         <Row gap={8} align="center">
           <TextField id="download-folder" value={settings.folder} placeholder={defaultDownloadFolder()} onChange={folder => saveTransferSettings({ folder }, true)} style={{ flex: 1, ...mono, fontSize: 12.5 }} />
           <Action icon="folder" label={t("Choose…")} onClick={() => { void chooseDownloadFolder(); }} />
@@ -216,11 +240,114 @@ function TransferSettingsPage() {
             <Text size={12.5} weight={600} color={color.muted}>{t("Ask each time")}</Text>
           )}
         </Setting>
+        <Setting label={t("If a downloaded file already exists")} hint={settings.downloadConflict && settings.downloadConflict !== "ask" ? t("Every download over an existing file does this, as chosen with Always use this action.") : t("A dialog asks each time: overwrite, resume, rename or skip.")}>
+          {settings.downloadConflict && settings.downloadConflict !== "ask" ? (
+            <Row gap={8} align="center">
+              <Text size={12.5} weight={600} color={color.muted}>{CONFLICT_LABELS()[settings.downloadConflict]}</Text>
+              <Action label={t("Ask each time")} onClick={() => saveTransferSettings({ downloadConflict: "ask" })} />
+            </Row>
+          ) : (
+            <Text size={12.5} weight={600} color={color.muted}>{t("Ask each time")}</Text>
+          )}
+        </Setting>
         <Setting label={t("Default editor")} hint={t("Opens remote files picked with Open in the editor: the program's path, optionally with arguments. Empty: the system's app for the file type.")} stacked>
         <Row gap={8} align="center">
           <TextField id="default-editor" value={settings.editor} placeholder={t("System app")} onChange={editor => saveTransferSettings({ editor }, true)} style={{ flex: 1, ...mono, fontSize: 12.5 }} />
           <Action icon="file" label={t("Choose…")} onClick={() => { void chooseEditor(); }} />
         </Row>
+      </Setting>
+    </Column>
+  );
+}
+
+/** The filter being typed on the Name filters page. */
+let newFilter = "";
+
+function addTypedFilter(): void {
+  if (!newFilter.trim()) return;
+  void addNameFilter(newFilter);
+  newFilter = "";
+  refresh();
+}
+
+/** Saved name filters: each hides matching entries of the remote file list while it is on. */
+function NameFiltersPage() {
+  return (
+    <Column>
+      <Setting label={t("Add a filter")} hint={t("A name, or a pattern where * stands for any text and ? for one character; case is ignored. Filters that are on hide matching files and folders in the remote list, together with the quick filter.")} stacked>
+        <Row gap={8} align="center">
+          <TextField id="name-filter-new" value={newFilter} placeholder="*.log" onChange={value => { newFilter = value; refresh(); }} onSubmit={addTypedFilter} style={{ flex: 1, ...mono, fontSize: 12.5 }} />
+          <Action icon="plus" label={t("Add")} disabled={!newFilter.trim()} onClick={addTypedFilter} />
+        </Row>
+      </Setting>
+      {nameFilters.list.map((filter, index) => (
+        <Setting key={`${index}-${filter.pattern}`} label={filter.pattern}>
+          <Row gap={8} align="center">
+            <Toggle value={filter.enabled} onChange={enabled => { void toggleNameFilter(index, enabled); }} />
+            <IconAction icon="trash" label={t("Remove the filter {pattern}", { pattern: filter.pattern })} onClick={() => { void removeNameFilter(index); }} />
+          </Row>
+        </Setting>
+      ))}
+      {nameFilters.list.length ? null : <Text size={12.5} color={color.faint} style={{ padding: { top: 16 } }}>{t("No saved filters.")}</Text>}
+    </Column>
+  );
+}
+
+/**
+ * Holds the keyboard while keys are recorded: a focusable box, not a button, so Enter and Space
+ * click nothing, and Escape stays here (ending the recording) instead of closing the dialog.
+ * Tab may move the focus away: it comes straight back.
+ */
+function Recorder({ action }: { action: ShortcutAction }) {
+  const id = `shortcut-recorder-${action}`;
+  return (
+    <Row
+      id={id}
+      focusable
+      autoFocus
+      onEscape={stopRecording}
+      onBlur={() => { if (shortcuts.recording === action && ui.settingsOpen) dialogs.focus(id); }}
+      align="center"
+      style={{ height: 34, shrink: 0, padding: { left: 12, right: 12 }, radius: radius.control, background: color.accent }}
+    >
+      <Text size={13} weight={600} color={color.accentInk} style={{ whiteSpace: "nowrap" }}>{t("Press keys…")}</Text>
+    </Row>
+  );
+}
+
+/** Each app action with its keys: a click records new ones, a clash with another action or a reserved key is flagged. */
+function ShortcutsPage() {
+  const clashes = conflicts();
+  return (
+    <Column>
+      <Setting label={t("Shift inside a terminal")} hint={t("Shells and editors use Ctrl+W, Ctrl+L, Ctrl+K and Ctrl+N themselves, so inside a tab every shortcut also takes Shift. Off: the keys work as set everywhere, and the terminal no longer gets them.")}>
+        <Toggle value={shortcuts.terminalShift} onChange={on => { void setTerminalShift(on); }} />
+      </Setting>
+      {SHORTCUTS.map(item => {
+        const recording = shortcuts.recording === item.id;
+        const clash = clashes[item.id];
+        const changed = shortcuts.bindings[item.id] !== item.keys;
+        // The default tab digits share the doubt, but they work on layouts with digits under Shift.
+        const homeOnly = changed && !worksInTabs(item.id);
+        const notes = [
+          clash ? t("Also used by {actions}", { actions: clash.map(clashLabel).join(", ") }) : "",
+          homeOnly ? t("Only outside a tab: with the Shift added there, {keys} types another character.", { keys: comboText(shortcuts.bindings[item.id]) }) : "",
+        ].filter(Boolean).join(" ");
+        const hint = recording
+          ? shortcuts.refused ? t("Use Ctrl, Alt or {meta} with the key, or a function key. Escape cancels.", { meta: comboText("Meta") }) : t("Press the new combination. Escape cancels.")
+          : notes || undefined;
+        return (
+          <Setting key={item.id} label={item.label()} hint={hint}>
+            <Row gap={6} align="center">
+              {(clash || homeOnly) && !recording ? <Glyph name="alert" size={15} color={color.warn} /> : null}
+              {recording ? <Recorder action={item.id} /> : <Action label={comboText(shortcuts.bindings[item.id])} onClick={() => startRecording(item.id)} />}
+              {changed ? <IconAction icon="refresh" id={`shortcut-reset-${item.id}`} label={t("Back to {keys}", { keys: comboText(item.keys) })} onClick={() => { void resetShortcut(item.id); }} /> : <Row style={{ width: 30, shrink: 0 }} />}
+            </Row>
+          </Setting>
+        );
+      })}
+      <Setting label={t("Default shortcuts")} hint={t("Every action back to its original keys, with Shift inside a terminal.")}>
+        <Action label={t("Reset all")} icon="refresh" onClick={() => { void resetShortcuts(); }} />
       </Setting>
     </Column>
   );
@@ -255,19 +382,24 @@ export function Settings() {
   const width = dialogWidth(820);
   const height = Math.min(560, viewport().height - 48);
   const gutter = narrow ? 16 : 28;
+  // The Shortcuts page goes away when a touch screen takes over, and a recording with it.
+  if (!PAGES().some(item => item.value === page)) {
+    page = "appearance";
+    stopRecording();
+  }
   return (
-    <Modal open={ui.settingsOpen} onOpenChange={open => { ui.settingsOpen = open; }} width={width} closeOnOverlay closeOnEscape showClose={false} style={{ maxWidth: "100%", padding: 0, background: color.panel, borderColor: color.lineStrong, borderWidth: 1, radius: 14 }}>
+    <Modal open={ui.settingsOpen} onOpenChange={settingsOpenChange} width={width} closeOnOverlay closeOnEscape showClose={false} style={{ maxWidth: "100%", padding: 0, background: color.panel, borderColor: color.lineStrong, borderWidth: 1, radius: 14 }}>
       <Row align="stretch" style={{ width, height, radius: 14, overflow: "hidden" }}>
         {narrow ? null : <SettingsNav height={height} />}
         <Column flex={1} style={{ minWidth: 0, height }}>
           <Row align="center" justify="between" style={{ height: 58, shrink: 0, padding: { left: gutter, right: 14 }, borderColor: color.line, borderWidth: { bottom: 1 } }}>
             <Text size={16} weight={650} color={color.text}>{PAGES().find(item => item.value === page)!.label}</Text>
-            <IconAction icon="x" label={t("Close settings")} onClick={() => { ui.settingsOpen = false; }} />
+            <IconAction icon="x" label={t("Close settings")} onClick={closeSettings} />
           </Row>
           {narrow ? (
             // No room for the side list on a phone: the pages become a switch under the title.
             <Row style={{ shrink: 0, padding: { left: gutter, right: gutter, top: 12 } }}>
-              <Segments value={page} options={PAGES()} onChange={value => { page = value; ui.settingsOpen = true; }} />
+              <Segments value={page} options={PAGES()} onChange={openSettingsPage} />
             </Row>
           ) : null}
           <Scroll flex={1} style={{ minHeight: 0 }}>
@@ -299,6 +431,10 @@ export function Settings() {
                 <About />
                 ) : page === "security" ? (
                 <Security />
+                ) : page === "filters" ? (
+                <NameFiltersPage />
+                ) : page === "shortcuts" ? (
+                <ShortcutsPage />
                 ) : page === "transfers" ? (
                 <TransferSettingsPage />
                 ) : (

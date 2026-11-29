@@ -17,7 +17,7 @@ import { AuditCard, AuditChip } from "./Audit";
 import { Glyph } from "../ui/icons";
 import { ANDROID, Action, compact, dialogWidth, Field, gutter, Hint, IconAction, Label, Segments, TextField, mono, relativeTime, touch } from "../ui/kit";
 import { color, labels, radius } from "../ui/tokens";
-import { t } from "../i18n";
+import { locale, t } from "../i18n";
 
 let quick = "";
 /** Whether the title bar has room for the quick-connect field; the hosts page shows it otherwise. */
@@ -119,10 +119,10 @@ function HostRow({ host }: { host: VaultRecord<HostData> }) {
       </Row>
       {/* A finger has no hover: the buttons stay visible, and the row itself connects. */}
       <Row gap={2} style={{ opacity: active || touch() ? 1 : 0, width: narrow ? undefined : audit ? 128 : 96, shrink: 0, justify: "end" }}>
-        {audit && !ui.audits[host.id] && ui.auditRuns[host.id]?.state !== "running" ? <IconAction icon="shield" label={t("Security audit of {name}", { name: data.name })} onClick={() => openAudit(host.id)} /> : null}
-        <IconAction icon="folder" label={t("Files on {name}", { name: data.name })} onClick={() => openFiles(host.id)} />
-        <IconAction icon="pencil" label={t("Edit {name}", { name: data.name })} onClick={() => editHost(host.id)} />
-        {narrow ? null : <IconAction icon="play" label={t("Connect to {name}", { name: data.name })} color={color.accent} onClick={() => connect(host.id)} />}
+        {audit && !ui.audits[host.id] && ui.auditRuns[host.id]?.state !== "running" ? <IconAction id={`host-${host.id}-audit`} icon="shield" label={t("Security audit of {name}", { name: data.name })} onClick={() => openAudit(host.id)} /> : null}
+        <IconAction id={`host-${host.id}-files`} icon="folder" label={t("Files on {name}", { name: data.name })} onClick={() => openFiles(host.id)} />
+        <IconAction id={`host-${host.id}-edit`} icon="pencil" label={t("Edit {name}", { name: data.name })} onClick={() => editHost(host.id)} />
+        {narrow ? null : <IconAction id={`host-${host.id}-connect`} icon="play" label={t("Connect to {name}", { name: data.name })} color={color.accent} onClick={() => connect(host.id)} />}
       </Row>
     </Pressable>
   );
@@ -385,12 +385,36 @@ function Editor() {
                 <Glyph name="route" size={13} color={color.faint} />
                 <TextField value={rule.host} placeholder="127.0.0.1" onChange={value => { rule.host = value; }} style={{ flex: 1, ...mono, fontSize: 12 }} />
                 <TextField value={String(rule.port || "")} placeholder={t("Port")} onChange={value => { rule.port = Number(value.replace(/\D/g, "")); }} style={{ width: 64, ...mono, fontSize: 12 }} />
-                <IconAction icon="x" label={t("Remove this forward")} onClick={() => { data.forwards = (data.forwards ?? []).filter((_, other) => other !== index); }} />
+                <IconAction id={`forward-rule-${index}-remove`} icon="x" label={t("Remove this forward")} onClick={() => { data.forwards = (data.forwards ?? []).filter((_, other) => other !== index); }} />
               </Row>
             ))}
             <Hint>{data.forwards?.length ? t("localhost:local on this computer reaches host:port as the server sees it, while the session is open.") : t("Reach a database or dashboard behind the server, like ssh -L.")}</Hint>
           </Column>
-          <Field label={t("Group")} value={data.group ?? ""} placeholder={t("Ungrouped")} onChange={value => { data.group = value; }} />
+          <Field label={t("Default remote folder")} value={data.remoteFolder ?? ""} placeholder="~" monospace hint={t("Where the file browser opens: an absolute path or one from ~. Empty: the home folder.")} onChange={value => { data.remoteFolder = value; }} />
+          {/* Android has no local pane. */}
+          {ANDROID ? null : (
+            <Column gap={6}>
+              <Label>{t("Default local folder")}</Label>
+              <Row gap={8} align="center">
+                <TextField value={data.localFolder ?? ""} placeholder={t("This device's default")} onChange={value => { data.localFolder = value; }} style={{ flex: 1, ...mono, fontSize: 12.5 }} />
+                <Action icon="folder" label={t("Choose…")} onClick={() => { void dialogs.folder(t("Default local folder")).then(folder => { if (folder) data.localFolder = folder; }); }} />
+              </Row>
+              <Hint>{t("Where the local pane of the file browser opens for this host.")}</Hint>
+            </Column>
+          )}
+          {(() => {
+            const groups = [...new Set(ui.hosts.map(host => host.data.group?.trim() ?? "").filter(Boolean))].sort((a, b) => a.localeCompare(b, locale()));
+            const typed = data.group?.trim() ?? "";
+            return (
+              <Column gap={6} style={{ minWidth: 0 }}>
+                <Label>{t("Group")}</Label>
+                <Row gap={8} align="center">
+                  <TextField value={data.group ?? ""} placeholder={t("Ungrouped")} onChange={value => { data.group = value; }} style={{ flex: 1 }} />
+                  {groups.length ? <Select style={{ width: compact() ? 140 : 200 }} id="host-group" value={groups.includes(typed) ? typed : undefined} placeholder={t("Choose a group")} options={groups.map(group => ({ value: group, label: group }))} onValueChange={value => { data.group = value; }} /> : null}
+                </Row>
+              </Column>
+            );
+          })()}
           <Column gap={8}>
             <Label>{t("Label")}</Label>
             <Row gap={8}>
@@ -422,9 +446,9 @@ type Order = "recent" | "name" | "group";
 /** How the list is ordered: the hosts used last come first unless the user picks otherwise. */
 let order: Order = "recent";
 const ORDERS = (): { value: Order; label: string }[] => [
-  { value: "recent", label: "Recent" },
-  { value: "name", label: "Name" },
-  { value: "group", label: "Group" },
+  { value: "recent", label: t("Recent") },
+  { value: "name", label: t("Name") },
+  { value: "group", label: t("Group") },
 ];
 
 const byName = (a: VaultRecord<HostData>, b: VaultRecord<HostData>) => a.data.name.localeCompare(b.data.name);

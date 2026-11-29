@@ -62,7 +62,7 @@ export function Forwards() {
                   </Row>}
                   <Text size={12} color={tone} style={{ width: narrow ? undefined : 70, shrink: 0, whiteSpace: "nowrap" }}>{state === "up" ? t("Active") : state === "error" ? t("Failed") : state === "starting" ? t("Starting") : t("Off")}</Text>
                   {state === "off" && !narrow ? <Action icon="play" label={t("Open")} onClick={() => connect(host.id)} /> : null}
-                  <IconAction icon="pencil" label={t("Edit {name}", { name: host.data.name })} onClick={() => { ui.view = "hosts"; editHost(host.id); }} />
+                  <IconAction id={`forward-${host.id}-${index}-edit`} icon="pencil" label={t("Edit {name}", { name: host.data.name })} onClick={() => { ui.view = "hosts"; editHost(host.id); }} />
                 </Row>
               );
             })}

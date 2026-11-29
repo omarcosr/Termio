@@ -16,3 +16,4 @@ mod surface;
 mod terminal;
 mod termius;
 mod v8;
+mod watch;

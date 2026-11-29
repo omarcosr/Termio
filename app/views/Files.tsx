@@ -1,11 +1,18 @@
 import { Column, Modal, Pressable, Row, Scroll, Text, clipboard, viewport, type Style } from "@tarve/core";
-import { answerConflict, browse, cancelAll, cancelTransfer, chmodEntries, clearTransfers, CONFLICT_ACTIONS, dialogs, editRemote, refresh, toast, joinPath, makeDirectory, makeFile, moveEntries, openLocalFile, parentPath, pauseTransfers, removeEntries, renameEntry, retryFailed, retryTransfer, revealLocal, saveDownloads, ui, uploadEdited, uploadFiles, type ConflictAction, type FileFacts, type FilesInfo, type RemoteEntry, type Transfer } from "../state/store";
+import { answerConflict, browse, cancelAll, cancelTransfer, chmodEntries, clearTransfers, CONFLICT_ACTIONS, dialogs, editRemote, refresh, toast, joinPath, makeDirectory, makeFile, moveEntries, openLocalFile, parentPath, pauseTransfers, removeEntries, resumeHeld, renameEntry, retryFailed, retryTransfer, revealLocal, saveDownloads, ui, uploadEdited, uploadFiles, type ChmodScope, type ConflictAction, type FileFacts, type FilesInfo, type RemoteEntry, type Transfer } from "../state/store";
 import { Glyph, type IconId } from "../ui/icons";
 import { compact, dialogWidth, touch, Action, ANDROID, Hint, IconAction, Label, TextField, mono } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
 import { locale, plural, t } from "../i18n";
+import { hiddenByFilters, nameHider } from "../state/filters";
+import { BookmarksButton, bookmarksOpen } from "./Bookmarks";
+import { SftpLog, toggleLog } from "./SftpLog";
+import { EditedFileDialog } from "./EditedFile";
+import { differences, downloadInto, localDrag, localState, makeFolderAndOpen, navigateRemote, paneShown, syncBlock, toggleLocalPane } from "../state/local";
+import { differenceStyle, LocalOverlays, LocalPane } from "./LocalPane";
+import { closeSearch, openSearch, RemoteSearchDialog, searchOpen } from "./RemoteSearch";
 
-type SortKey = "name" | "size" | "modified";
+type SortKey = "name" | "size" | "modified" | "type" | "permissions" | "owner";
 type TransferFilter = "all" | "active" | "failed" | "done";
 
 interface Draft {
@@ -40,6 +47,10 @@ const DOUBLE_CLICK_MS = 450;
 /** The modifier keys held at the last press (raw pointer event, from main.tsx): Ctrl and Shift pick several rows. */
 let held = { ctrl: false, shift: false };
 
+export function heldModifiers(): { ctrl: boolean; shift: boolean } {
+  return held;
+}
+
 export function pointerModifiers(event: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): void {
   held = { ctrl: event.ctrlKey || event.metaKey, shift: event.shiftKey };
 }
@@ -48,12 +59,52 @@ export function pointerModifiers(event: { ctrlKey: boolean; metaKey: boolean; sh
 export function visibleEntries(files: FilesInfo): RemoteEntry[] {
   const state = draft(files);
   const filter = state.filter?.trim().toLowerCase();
+  const saved = nameHider();
   const { key, desc } = state.sort;
-  const order = (a: RemoteEntry, b: RemoteEntry) =>
-    key === "size" ? a.size - b.size : key === "modified" ? a.modified - b.modified : a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  const order = entryOrder(key);
   return files.entries
-    .filter(entry => !(files.hideHidden && entry.name.startsWith(".")) && (!filter || entry.name.toLowerCase().includes(filter)))
+    .filter(entry => !(files.hideHidden && entry.name.startsWith(".")) && !saved(entry.name) && (!filter || entry.name.toLowerCase().includes(filter)))
     .sort((a, b) => Number(b.directory) - Number(a.directory) || (desc ? -order(a, b) : order(a, b)));
+}
+
+/** How a column sorts, ascending; ties go by name. */
+export function entryOrder(key: SortKey): (a: RemoteEntry, b: RemoteEntry) => number {
+  const byName = (a: RemoteEntry, b: RemoteEntry) => a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  const by = <T,>(value: (entry: RemoteEntry) => T, compare: (x: T, y: T) => number) => (a: RemoteEntry, b: RemoteEntry) => compare(value(a), value(b)) || byName(a, b);
+  const text = (x: string, y: string) => x.localeCompare(y);
+  const number = (x: number, y: number) => x - y;
+  switch (key) {
+    case "size": return by(entry => entry.size, number);
+    case "modified": return by(entry => entry.modified, number);
+    case "type": return by(entryType, text);
+    case "permissions": return by(entry => entry.mode ?? 0, number);
+    case "owner": return by(ownerText, text);
+    case "name": return byName;
+  }
+}
+
+/** The type column: folder, link, or the extension's kind of file. */
+export function entryType(entry: RemoteEntry): string {
+  if (entry.link != null) return entry.directory ? t("Link to folder") : t("Link");
+  if (entry.directory) return t("Folder");
+  const dot = entry.name.lastIndexOf(".");
+  return dot > 0 && dot < entry.name.length - 1 ? t("{ext} file", { ext: entry.name.slice(dot + 1).toUpperCase() }) : t("File");
+}
+
+/** `drwxr-xr-x`; a link `l` with its target's bits, `lrwxr-x---`; empty when the server reported no permissions. */
+export function permissionsText(entry: RemoteEntry): string {
+  if (!entry.mode && entry.link == null) return "";
+  return (entry.link != null ? "l" : entry.directory ? "d" : "-") + modeText(entry.mode ?? 0);
+}
+
+/** `owner group`, as `ls -l` shows them. */
+export function ownerText(entry: RemoteEntry): string {
+  return [entry.owner, entry.group].filter(Boolean).join(" ");
+}
+
+/** Type, permissions and owner need room: a phone, or a list sharing a narrow window, leaves them out. */
+function extraColumns(files: FilesInfo): boolean {
+  return !compact() && viewport().width >= (localState(files).open ? 1700 : 1100);
 }
 
 function selectedEntries(files: FilesInfo): RemoteEntry[] {
@@ -68,7 +119,9 @@ function selectOnly(files: FilesInfo, name: string): void {
 }
 
 function openEntry(files: FilesInfo, entry: RemoteEntry): void {
-  if (entry.directory) void browse(files, joinPath(files.path, entry.name));
+  if (entry.directory) void navigateRemote(files, joinPath(files.path, entry.name));
+  // Beside the local pane a file goes into the local folder shown, as in FileZilla.
+  else if (paneShown(files) && localState(files).path) void downloadInto(files, [entry], localState(files).path);
   else void saveDownloads(files, [entry]);
 }
 
@@ -100,7 +153,7 @@ function startRename(files: FilesInfo, entry: RemoteEntry): void {
   refresh();
 }
 
-function copyText(text: string): void {
+export function copyText(text: string): void {
   clipboard.writeText(text).then(() => toast(t("Copied")), () => toast(t("Could not reach the clipboard"), "error"));
 }
 
@@ -132,7 +185,7 @@ export function size(bytes: number): string {
   return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
 }
 
-function when(seconds: number): string {
+export function when(seconds: number): string {
   if (!seconds) return "";
   const date = new Date(seconds * 1000);
   const sameYear = date.getFullYear() === new Date().getFullYear();
@@ -156,7 +209,7 @@ function goTo(files: FilesInfo, typed: string): void {
   if (!path) return;
   const absolute = resolvePath(files, path);
   // Back to the crumbs only once the folder opened; a wrong path keeps the field to fix it.
-  void browse(files, absolute).then(() => { if (files.path !== absolute) draft(files).path = path; });
+  void navigateRemote(files, absolute).then(() => { if (files.path !== absolute) draft(files).path = path; });
 }
 
 /** Shows the field's text in place of the crumbs, holding the current path. */
@@ -259,6 +312,12 @@ function Crumbs({ files }: { files: FilesInfo }) {
 /** The node being dragged: rows of one browser, by name. */
 let dragging: { files: FilesInfo; names: string[] } | undefined;
 
+/** The remote rows of `files` being dragged, for the local pane to download. */
+export function draggedEntries(files: FilesInfo): RemoteEntry[] | undefined {
+  const moving = dragging;
+  return moving?.files === files ? files.entries.filter(entry => moving.names.includes(entry.name)) : undefined;
+}
+
 /**
  * What makes a node take a drag: rows dragged from the list move into `target`, files dragged in
  * from the system upload into it. `key` names the node in `dropOver`, for its highlight.
@@ -271,12 +330,13 @@ function dropProps(files: FilesInfo, key: string, target: string) {
     refresh();
   };
   return {
-    onDragEnter: () => { if (dragging?.files === files && !dragging.names.includes(key)) over(true); },
+    onDragEnter: () => { if ((dragging?.files === files && !dragging.names.includes(key)) || localDrag.current?.files === files) over(true); },
     onDragLeave: () => over(false),
     onDrop: () => {
       const moving = dragging;
       over(false);
       if (moving?.files === files) void moveEntries(files, files.entries.filter(entry => moving.names.includes(entry.name)), target);
+      else if (localDrag.current?.files === files) void uploadFiles(files, localDrag.current.paths, target);
     },
     onFileDragEnter: () => over(true),
     onFileDragLeave: () => over(false),
@@ -287,7 +347,7 @@ function dropProps(files: FilesInfo, key: string, target: string) {
   };
 }
 
-const dropHighlight = { background: color.accentSoft, borderColor: color.accent, borderWidth: 1 } as const;
+export const dropHighlight = { background: color.accentSoft, borderColor: color.accent, borderWidth: 1 } as const;
 
 function EntryRow({ files, entry, index }: { files: FilesInfo; entry: RemoteEntry; index: number }) {
   const state = draft(files);
@@ -317,7 +377,7 @@ function EntryRow({ files, entry, index }: { files: FilesInfo; entry: RemoteEntr
       onDragEnd={() => { dragging = undefined; state.dropOver = undefined; refresh(); }}
       {...(entry.directory ? dropProps(files, entry.name, joinPath(files.path, entry.name)) : {})}
       control={{ role: "option", label: entry.name, selected }}
-      style={{ direction: "row", align: "center", gap: 12, height: 36, padding: { left: 14, right: 6 }, radius: radius.control, borderWidth: 1, borderColor: "transparent", background: selected ? color.raised : "transparent", hover: { background: color.raised }, ...(over ? dropHighlight : {}) }}
+      style={{ direction: "row", align: "center", gap: 12, height: 36, padding: { left: 14, right: 6 }, radius: radius.control, borderWidth: 1, borderColor: "transparent", background: selected ? color.raised : "transparent", hover: { background: color.raised }, ...(selected ? {} : differenceStyle(differences(files)?.remote.get(entry.name))), ...(over ? dropHighlight : {}) }}
     >
       <Glyph name={entry.directory ? "folder" : "file"} size={15} color={entry.directory ? color.accent : color.muted} />
       {renaming ? (
@@ -333,12 +393,20 @@ function EntryRow({ files, entry, index }: { files: FilesInfo; entry: RemoteEntr
           />
         </Row>
       ) : (
-        <Text size={13} color={color.text} style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", opacity: entry.name.startsWith(".") ? 0.7 : 1 }}>{entry.name}</Text>
+        <Row flex={1} gap={6} align="center" style={{ minWidth: 0 }}>
+          <Text size={13} color={color.text} style={{ shrink: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", opacity: entry.name.startsWith(".") ? 0.7 : 1 }}>{entry.name}</Text>
+          {entry.link != null ? <Row style={{ shrink: 0 }}><Glyph name="link" size={12} color={color.faint} /></Row> : null}
+          {entry.link != null && !compact() ? <Text size={12} color={color.faint} style={{ ...mono, shrink: 4, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{`→ ${entry.link || "?"}`}</Text> : null}
+        </Row>
       )}
       {compact() && selected ? null : <Text size={12} color={color.faint} style={{ ...mono, width: 80, shrink: 0, textAlign: "end" }}>{entry.directory ? "" : size(entry.size)}</Text>}
       {compact() ? null : <Text size={12} color={color.faint} style={{ width: 130, textAlign: "end" }}>{when(entry.modified)}</Text>}
+      {extraColumns(files) ? <Text size={12} color={color.faint} style={{ width: 100, shrink: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{entryType(entry)}</Text> : null}
+      {extraColumns(files) ? <Text size={12} color={color.faint} style={{ ...mono, width: 92, shrink: 0 }}>{permissionsText(entry)}</Text> : null}
+      {extraColumns(files) ? <Text size={12} color={color.faint} style={{ width: 120, shrink: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{ownerText(entry)}</Text> : null}
       {/* A phone shows the actions of the selected row only, where the size column was. */}
-      <Row gap={2} style={compact() ? { display: selected ? "flex" : "none", shrink: 0 } : { width: ACTIONS_WIDTH, justify: "end", opacity: selected ? 1 : 0.0 }}>
+      {/* Beside the local pane the name needs the room: the actions show on the selected row only. */}
+      <Row gap={2} style={compact() || paneShown(files) ? { display: selected ? "flex" : "none", shrink: 0 } : { width: ACTIONS_WIDTH, justify: "end", opacity: selected ? 1 : 0.0 }}>
         {entry.directory ? null : <IconAction icon="download" label={t("Download {name}", { name: entry.name })} onClick={() => saveDownloads(files, [entry])} onContextMenu={context} />}
         {/* Android has no editors to hand a file to. */}
         {entry.directory || ANDROID ? null : <IconAction icon="code" label={t("Open {name} in the editor", { name: entry.name })} onClick={() => editRemote(files, entry)} onContextMenu={context} />}
@@ -371,7 +439,7 @@ export function clock(seconds: number): string {
 function transferStatus(transfer: Transfer): string {
   const rate = transferRate(transfer, Date.now());
   switch (transfer.state) {
-    case "queued": return t("Queued");
+    case "queued": return transfer.held ? t("Waiting to be resumed") : t("Queued");
     case "cancelled": return t("Cancelled");
     case "error": return t("Failed");
     case "done": return [size(transfer.total ?? transfer.done), transfer.started && transfer.finished ? clock((transfer.finished - transfer.started) / 1000) : "", rate ? `${size(rate)}/s` : ""].filter(Boolean).join(" · ");
@@ -408,6 +476,7 @@ function queueMenu(files: FilesInfo): MenuEntry[] {
   const items: MenuEntry[] = [files.paused
     ? { icon: "play", label: t("Resume the queue"), run: () => pauseTransfers(files, false) }
     : { icon: "pause", label: t("Pause the queue"), run: () => pauseTransfers(files, true) }];
+  if (files.transfers.some(item => item.held)) items.push({ icon: "play", label: t("Resume kept transfers"), run: () => resumeHeld(files) });
   if (files.transfers.some(isFailed)) items.push({ icon: "refresh", label: t("Retry failed"), run: () => retryFailed(files) });
   if (files.transfers.some(item => item.state === "done")) items.push({ icon: "check", label: t("Clear finished"), run: () => clearTransfers(files, ["done"]) });
   if (files.transfers.some(item => !isActive(item))) items.push({ icon: "x", label: t("Clear all finished and failed"), run: () => clearTransfers(files, FINISHED) });
@@ -423,18 +492,19 @@ function TransferRow({ files, transfer }: { files: FilesInfo; transfer: Transfer
     <Pressable
       focusable={false}
       onContextMenu={position => openMenu(position.x, position.y, transferMenu(files, transfer))}
-      style={{ direction: "column", gap: 6, padding: { top: 8, bottom: 8 } }}
+      style={{ direction: "column", gap: 6, padding: { top: 8, bottom: 8 }, cursor: "default" }}
     >
       <Row gap={8} align="center">
         <Glyph name={transfer.direction === "up" ? "upload" : "download"} size={13} color={tone} />
         <Text size={12.5} color={color.text} style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{name}</Text>
         <Row gap={2} style={{ shrink: 0 }}>
           {/* A file downloaded to edit: open it again, or send the edited copy back over the original. */}
-          {transfer.edit && transfer.state === "done" ? <IconAction icon="code" size={22} label={t("Open {name} in the editor", { name })} onClick={() => openLocalFile(transfer.edit!.local)} /> : null}
-          {transfer.edit && transfer.state === "done" ? <IconAction icon="upload" size={22} color={color.accent} label={t("Upload the edited {name}", { name })} onClick={() => uploadEdited(files, transfer)} /> : null}
-          {!transfer.edit && transfer.state === "done" && transfer.direction === "down" ? <IconAction icon="folder" size={22} label={t("Show in folder")} onClick={() => revealLocal(transfer.args.local)} /> : null}
-          {isFailed(transfer) ? <IconAction icon="refresh" size={22} label={t("Retry")} onClick={() => retryTransfer(files, transfer)} /> : null}
+          {transfer.edit && transfer.state === "done" ? <IconAction id={`transfer-${transfer.id}-edit`} icon="code" size={22} label={t("Open {name} in the editor", { name })} onClick={() => openLocalFile(transfer.edit!.local)} /> : null}
+          {transfer.edit && transfer.state === "done" ? <IconAction id={`transfer-${transfer.id}-send`} icon="upload" size={22} color={color.accent} label={t("Upload the edited {name}", { name })} onClick={() => uploadEdited(files, transfer)} /> : null}
+          {!transfer.edit && transfer.state === "done" && transfer.direction === "down" ? <IconAction id={`transfer-${transfer.id}-reveal`} icon="folder" size={22} label={t("Show in folder")} onClick={() => revealLocal(transfer.args.local)} /> : null}
+          {isFailed(transfer) ? <IconAction id={`transfer-${transfer.id}-retry`} icon="refresh" size={22} label={t("Retry")} onClick={() => retryTransfer(files, transfer)} /> : null}
           <IconAction
+            id={`transfer-${transfer.id}-close`}
             icon="x"
             size={22}
             label={isActive(transfer) ? t("Cancel") : t("Remove from list")}
@@ -473,22 +543,30 @@ export function Files({ files }: { files: FilesInfo }) {
   const shown = visibleEntries(files);
   const up = parentPath(files.path);
   const listOver = state.dropOver === "";
+  // The local pane is for a desktop window wide enough for two lists; beside it the toolbar keeps to icons.
+  const localOpen = paneShown(files);
+  const tight = narrow || localOpen;
   return (
     <Column flex={1} style={{ minHeight: 0 }}>
       <Row flex={1} align="stretch" style={{ minHeight: 0 }}>
-      <Column flex={1} style={{ minWidth: 0 }}>
+      {localOpen ? <LocalPane files={files} /> : null}
+      <Column flex={localOpen ? 1.2 : 1} style={{ minWidth: 0 }}>
         <Row gap={narrow ? 4 : 8} align="center" style={{ height: 52, padding: { left: narrow ? 8 : 16, right: narrow ? 8 : 16 }, borderColor: color.line, borderWidth: { bottom: 1 } }}>
           {/* Rows dropped on the up button move into the parent folder. */}
           <Row {...(files.path === "/" ? {} : dropProps(files, "..", up))} style={{ radius: radius.control, borderWidth: 1, borderColor: "transparent", ...(state.dropOver === ".." ? dropHighlight : {}) }}>
-            <IconAction icon="up" label={t("Up one folder")} onClick={() => browse(files, up)} />
+            <IconAction icon="up" label={t("Up one folder")} onClick={() => navigateRemote(files, up)} />
           </Row>
           <PathBar files={files} />
           <IconAction icon="refresh" label={t("Refresh")} onClick={() => browse(files, files.path)} />
+          <BookmarksButton files={files} />
           <IconAction icon="search" label={t("Filter")} color={state.filter !== undefined ? color.accent : undefined} onClick={() => toggleFilter(files)} />
-          {narrow ? <IconAction icon="folderPlus" label={t("New folder")} onClick={() => openPrompt(files, "folder")} /> : <Action icon="folderPlus" label={t("New folder")} onClick={() => openPrompt(files, "folder")} />}
-          {narrow ? <IconAction icon="upload" label={t("Upload")} color={color.accent} onClick={() => pickUpload(files)} /> : <Action tone="primary" icon="upload" label={t("Upload")} onClick={() => pickUpload(files)} />}
+          <IconAction icon="folderSearch" label={t("Find files…")} onClick={() => openSearch(files)} />
+          {tight ? <IconAction icon="folderPlus" label={t("New folder")} onClick={() => openPrompt(files, "folder")} /> : <Action icon="folderPlus" label={t("New folder")} onClick={() => openPrompt(files, "folder")} />}
+          {tight ? <IconAction icon="upload" label={t("Upload")} color={color.accent} onClick={() => pickUpload(files)} /> : <Action tone="primary" icon="upload" label={t("Upload")} onClick={() => pickUpload(files)} />}
+          {narrow || ANDROID ? null : <IconAction icon="monitor" label={localOpen ? t("Hide local files") : t("Show local files")} color={localOpen ? color.accent : undefined} onClick={() => toggleLocalPane(files)} />}
           {/* The transfers panel toggles from here, even with none yet. */}
           {narrow ? null : <IconAction icon={transfersShown(files) ? "panelClose" : "panelOpen"} label={transfersShown(files) ? t("Hide transfers") : t("Show transfers")} color={transfersShown(files) ? color.accent : undefined} onClick={() => toggleTransfers(files)} />}
+          <IconAction icon="terminal" label={files.logOpen ? t("Hide the log") : t("Show the log")} color={files.logOpen ? color.accent : undefined} onClick={() => toggleLog(files)} />
         </Row>
         {state.filter !== undefined ? (
           <Row gap={8} align="center" style={{ padding: { left: 16, right: 16, top: 8, bottom: 8 }, borderColor: color.line, borderWidth: { bottom: 1 } }}>
@@ -505,10 +583,13 @@ export function Files({ files }: { files: FilesInfo }) {
             <IconAction icon="x" label={t("Close the filter")} onClick={() => toggleFilter(files)} />
           </Row>
         ) : null}
-        <Row gap={12} style={{ padding: { left: 30, right: narrow ? 14 : ACTIONS_WIDTH + 12, top: 10, bottom: 6 } }}>
+        <Row gap={12} style={{ padding: { left: 30, right: narrow || localOpen ? 14 : ACTIONS_WIDTH + 12, top: 10, bottom: 6 } }}>
           <SortHeader files={files} column="name" label={t("Name")} style={{ flex: 1 }} />
           <SortHeader files={files} column="size" label={t("Size")} style={{ width: 80, justify: "end" }} />
           {narrow ? null : <SortHeader files={files} column="modified" label={t("Modified")} style={{ width: 130, justify: "end" }} />}
+          {extraColumns(files) ? <SortHeader files={files} column="type" label={t("Type")} style={{ width: 100, shrink: 0 }} /> : null}
+          {extraColumns(files) ? <SortHeader files={files} column="permissions" label={t("Permissions")} style={{ width: 92, shrink: 0 }} /> : null}
+          {extraColumns(files) ? <SortHeader files={files} column="owner" label={t("Owner/Group")} style={{ width: 120, shrink: 0 }} /> : null}
         </Row>
         {/* The list's empty space: its own right-click menu, a click that clears the selection, and files dropped from the system. */}
         <Pressable
@@ -520,7 +601,10 @@ export function Files({ files }: { files: FilesInfo }) {
           onFileDragEnter={() => { state.dropOver = ""; refresh(); }}
           onFileDragLeave={() => { if (state.dropOver === "") state.dropOver = undefined; refresh(); }}
           onFileDrop={event => { state.dropOver = undefined; void uploadFiles(files, event.paths); refresh(); }}
-          style={{ minHeight: 0, margin: 4, radius: radius.control, borderWidth: 1, borderColor: listOver ? color.accent : "transparent", background: listOver ? color.accentSoft : "transparent" }}
+          onDragEnter={() => { if (localDrag.current?.files === files) { state.dropOver = ""; refresh(); } }}
+          onDragLeave={() => { if (state.dropOver === "") state.dropOver = undefined; refresh(); }}
+          onDrop={() => { state.dropOver = undefined; if (localDrag.current?.files === files) void uploadFiles(files, localDrag.current.paths); refresh(); }}
+          style={{ minHeight: 0, margin: 4, cursor: "default", radius: radius.control, borderWidth: 1, borderColor: listOver ? color.accent : "transparent", background: listOver ? color.accentSoft : "transparent" }}
         >
           <Scroll flex={1}>
             <Column gap={1} style={{ padding: { left: 4, right: 4, bottom: 16 }, opacity: files.loading ? 0.6 : 1 }}>
@@ -533,6 +617,7 @@ export function Files({ files }: { files: FilesInfo }) {
       </Column>
       {transfersShown(files) && !narrow ? <Transfers files={files} narrow={false} /> : null}
     </Row>
+    {files.logOpen ? <SftpLog files={files} narrow={narrow} /> : null}
     {/* A phone has no room beside the list: the transfers sit under it. */}
     {transfersShown(files) && narrow ? <Transfers files={files} narrow /> : null}
     {/* A phone has no room for the toggle in the toolbar: a thin bar under the list brings the panel back. */}
@@ -564,6 +649,7 @@ function SortHeader({ files, column, label, style }: { files: FilesInfo; column:
 /** Under the list: how many folders and files, their size, and what is selected. */
 function StatusBar({ files, shown }: { files: FilesInfo; shown: RemoteEntry[] }) {
   const picked = selectedEntries(files);
+  const filtered = hiddenByFilters(files.entries, files.hideHidden);
   const total = (entries: RemoteEntry[]) => entries.reduce((sum, entry) => sum + (entry.directory ? 0 : entry.size), 0);
   const folders = shown.filter(entry => entry.directory).length;
   const text = picked.length
@@ -573,6 +659,7 @@ function StatusBar({ files, shown }: { files: FilesInfo; shown: RemoteEntry[] })
     <Row align="center" gap={8} style={{ height: 28, shrink: 0, padding: { left: 16, right: 16 }, borderColor: color.line, borderWidth: { top: 1 } }}>
       <Text size={11.5} color={color.faint} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{text}</Text>
       {files.hideHidden ? <Text size={11.5} color={color.faint} style={{ shrink: 0 }}>{t("Hidden files not shown")}</Text> : null}
+      {filtered ? <Text size={11.5} color={color.faint} style={{ shrink: 0 }}>{plural(filtered, "{count} hidden by name filters", "{count} hidden by name filters")}</Text> : null}
     </Row>
   );
 }
@@ -617,7 +704,7 @@ function Transfers({ files, narrow }: { files: FilesInfo; narrow: boolean }) {
         {files.transfers.some(isFailed) ? <IconAction icon="refresh" size={26} label={t("Retry failed")} onClick={() => retryFailed(files)} /> : null}
         {files.transfers.some(transfer => !isActive(transfer)) ? <IconAction icon="check" size={26} label={t("Clear all finished and failed")} onClick={() => clearTransfers(files, FINISHED)} /> : null}
         {files.transfers.some(isActive) ? <IconAction icon="trash" size={26} label={t("Cancel all")} onClick={() => cancelAll(files)} /> : null}
-        <IconAction icon="x" size={26} label={t("Hide transfers")} onClick={() => toggleTransfers(files)} />
+        <IconAction id="transfers-panel-hide" icon="x" size={26} label={t("Hide transfers")} onClick={() => toggleTransfers(files)} />
       </Row>
       {files.transfers.length ? (
         <Row gap={2} style={{ shrink: 0, padding: { top: 8, bottom: 4 } }}>
@@ -628,6 +715,12 @@ function Transfers({ files, narrow }: { files: FilesInfo; narrow: boolean }) {
         </Row>
       ) : null}
       {files.paused ? <Row style={{ padding: { top: 4 } }}><Hint>{t("Queue paused: new transfers wait until it resumes.")}</Hint></Row> : null}
+      {files.transfers.some(item => item.held) ? (
+        <Row gap={8} align="center" style={{ padding: { top: 4 } }}>
+          <Column flex={1} style={{ minWidth: 0 }}><Hint>{t("Transfers left unfinished last time wait here; new ones run meanwhile.")}</Hint></Column>
+          <Action icon="play" label={t("Resume")} onClick={() => resumeHeld(files)} />
+        </Row>
+      ) : null}
       {running.length ? <Row style={{ padding: { top: 4 } }}><Text size={11.5} color={color.faint} style={mono}>{`${plural(running.length, "{count} running", "{count} running")} · ${size(speed)}/s`}</Text></Row> : null}
       {files.transfers.length === 0 ? <Row style={{ padding: { top: 8 } }}><Hint>{t("No transfers yet.")}</Hint></Row> : null}
       <Scroll flex={1}>
@@ -658,11 +751,11 @@ interface MenuAction {
 }
 
 /** A menu line, or "-" for a separator. */
-type MenuEntry = MenuAction | "-";
+export type MenuEntry = MenuAction | "-";
 
 let menu: { x: number; y: number; items: MenuEntry[] } | undefined;
 
-function openMenu(x: number, y: number, items: MenuEntry[]): void {
+export function openMenu(x: number, y: number, items: MenuEntry[]): void {
   menu = { x, y, items };
   refresh();
 }
@@ -673,7 +766,8 @@ export function closeFileMenu(): boolean {
   else if (permissions) permissions = undefined;
   else if (prompt) prompt = undefined;
   else if (deleting) deleting = undefined;
-  else return false;
+  else if (syncBlock.current) syncBlock.current = undefined;
+  else if (!closeSearch()) return false;
   refresh();
   return true;
 }
@@ -685,9 +779,11 @@ function entryMenu(files: FilesInfo): MenuEntry[] {
   const one = count === 1 ? chosen[0] : undefined;
   const paths = chosen.map(entry => joinPath(files.path, entry.name));
   const items: MenuEntry[] = [];
-  if (one?.directory) items.push({ icon: "folder", label: t("Open"), detail: "Enter", run: () => void browse(files, paths[0]!) });
+  if (one?.directory) items.push({ icon: "folder", label: t("Open"), detail: "Enter", run: () => void navigateRemote(files, paths[0]!) });
   items.push({ icon: "download", label: count > 1 ? t("Download {count} items", { count }) : t("Download"), run: () => void saveDownloads(files, chosen) });
   items.push({ icon: "folderDown", label: t("Download to…"), run: () => void saveDownloads(files, chosen, true) });
+  const local = localState(files);
+  if (paneShown(files) && local.path) items.push({ icon: "download", label: t("Download into the local folder"), detail: local.path.split(/[\\/]/).filter(Boolean).pop(), run: () => void downloadInto(files, chosen, local.path) });
   if (one && !one.directory && !ANDROID) items.push({ icon: "code", label: t("Open in the editor"), run: () => void editRemote(files, one) });
   items.push("-");
   if (one) items.push({ icon: "pencil", label: t("Rename"), detail: "F2", run: () => startRename(files, one) });
@@ -716,11 +812,12 @@ function folderMenu(files: FilesInfo): MenuEntry[] {
     { icon: "refresh", label: t("Refresh"), detail: "F5", run: () => void browse(files, files.path) },
     { icon: "check", label: t("Select all"), detail: "Ctrl+A", run: () => selectAll(files) },
     { icon: "search", label: t("Filter"), detail: "Ctrl+F", run: () => toggleFilter(files) },
+    { icon: "folderSearch", label: t("Find files…"), run: () => openSearch(files) },
     { icon: "eye", label: files.hideHidden ? t("Show hidden files") : t("Hide hidden files"), run: () => { files.hideHidden = !files.hideHidden; } },
     "-",
     { icon: "copy", label: t("Copy the folder's path"), run: () => copyText(files.path) },
     { icon: "link", label: t("Copy URL"), run: () => copyText(remoteUrl(files, files.path)) },
-    { icon: "home", label: t("Go to the home folder"), run: () => void browse(files, files.home ?? "/") },
+    { icon: "home", label: t("Go to the home folder"), run: () => void navigateRemote(files, files.home ?? "/") },
   ];
   return items;
 }
@@ -737,7 +834,7 @@ function selectAll(files: FilesInfo): void {
  */
 export function filesKey(event: { key: string; id: string | null; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): boolean {
   const files = ui.tabs.find(tab => tab.id === ui.active)?.files;
-  if (!files || files.state !== "ready" || menu || permissions || prompt || deleting || ui.uploadConflict) return false;
+  if (!files || files.state !== "ready" || menu || permissions || prompt || deleting || syncBlock.current || searchOpen() || bookmarksOpen() || ui.uploadConflict) return false;
   const key = event.key.toLowerCase();
   const onRow = event.id?.startsWith(`files-entry-${files.id}-`) ?? false;
   if (key === "f5" && (onRow || event.id === null)) {
@@ -757,7 +854,7 @@ export function filesKey(event: { key: string; id: string | null; ctrlKey: boole
       if (chosen.length === 1) startRename(files, chosen[0]!);
       return true;
     case "backspace":
-      void browse(files, parentPath(files.path));
+      void navigateRemote(files, parentPath(files.path));
       return true;
     case "escape":
       state.selection = new Set();
@@ -875,7 +972,8 @@ function submitPrompt(): void {
   const value = open.value.trim();
   if (open.kind === "move") void moveEntries(open.files, open.entries, resolvePath(open.files, value));
   else if (open.kind === "file") void makeFile(open.files, value);
-  else void makeDirectory(open.files, value, open.kind === "folderOpen");
+  else if (open.kind === "folderOpen") void makeFolderAndOpen(open.files, value);
+  else void makeDirectory(open.files, value);
   refresh();
 }
 
@@ -984,7 +1082,8 @@ function DeleteDialog() {
   );
 }
 
-let permissions: { files: FilesInfo; entries: RemoteEntry[]; mode: number; text: string; busy?: boolean } | undefined;
+/** `recursive`: what changes inside the folders too; unset for the picked items alone. */
+let permissions: { files: FilesInfo; entries: RemoteEntry[]; mode: number; text: string; busy?: boolean; recursive?: ChmodScope } | undefined;
 
 function openPermissions(files: FilesInfo, entries: RemoteEntry[]): void {
   if (entries.length === 0) return;
@@ -997,6 +1096,14 @@ export const openPermissionsForTest = openPermissions;
 
 const WHO = () => [{ label: t("Owner"), shift: 6 }, { label: t("Group"), shift: 3 }, { label: t("Others"), shift: 0 }];
 const WHAT = () => [{ label: t("Read"), bit: 4 }, { label: t("Write"), bit: 2 }, { label: t("Execute"), bit: 1 }];
+const CHMOD_SCOPES = (): { value: ChmodScope; label: string }[] => [
+  { value: "all", label: t("All files and folders") },
+  { value: "files", label: t("Files only") },
+  { value: "folders", label: t("Folders only") },
+];
+
+/** A folder a recursive change walks into: links are not followed. */
+const isRealFolder = (entry: RemoteEntry) => entry.directory && entry.link == null;
 
 function setMode(mode: number): void {
   if (!permissions) return;
@@ -1010,7 +1117,7 @@ async function applyPermissions(): Promise<void> {
   if (!open || open.busy) return;
   open.busy = true;
   refresh();
-  const ok = await chmodEntries(open.files, open.entries, open.mode);
+  const ok = await chmodEntries(open.files, open.entries, open.mode, open.recursive);
   open.busy = false;
   if (ok && permissions === open) permissions = undefined;
   refresh();
@@ -1037,7 +1144,9 @@ function PermissionsDialog() {
   const open = permissions;
   const mode = open?.mode ?? 0;
   const valid = open ? /^[0-7]{3,4}$/.test(open.text.trim()) : false;
-  const changed = open ? open.entries.some(entry => mode !== currentMode(entry)) : false;
+  // What the folders hold may differ from what is shown: a recursive change is always worth applying.
+  const changed = open ? open.recursive !== undefined || open.entries.some(entry => mode !== currentMode(entry)) : false;
+  const folders = open?.entries.some(isRealFolder) ?? false;
   const first = open?.entries[0];
   return (
     <Modal
@@ -1093,7 +1202,17 @@ function PermissionsDialog() {
               </Row>
             </Column>
           </Row>
-          {open.entries.some(entry => entry.directory) ? <Hint>{t("Applies to this folder only, not to what is inside it.")}</Hint> : null}
+          {folders ? (
+            <Column gap={2}>
+              <CheckRow id="files-permissions-recursive" on={open.recursive !== undefined} label={t("Apply to subfolders and their contents")} onToggle={() => { open.recursive = open.recursive ? undefined : "all"; refresh(); }} />
+              {open.recursive ? (
+                <Column style={{ padding: { left: 24 } }}>
+                  {CHMOD_SCOPES().map(scope => <Radio key={scope.value} id={`files-permissions-${scope.value}`} on={open.recursive === scope.value} label={scope.label} onPick={() => { open.recursive = scope.value; refresh(); }} />)}
+                </Column>
+              ) : <Hint>{t("Applies to this folder only, not to what is inside it.")}</Hint>}
+            </Column>
+          ) : null}
+          {open.entries.some(entry => entry.link != null) ? <Hint>{open.recursive ? t("Links are not followed: they stay as they are.") : t("For a link, this changes what it points to.")}</Hint> : null}
           {first!.mode ? null : <Hint>{t("The server did not report the current permissions; these are the usual ones.")}</Hint>}
         </Column>
       ) : null}
@@ -1163,7 +1282,7 @@ function FileFactsView({ label, path, facts }: { label: string; path: string; fa
   );
 }
 
-/** An upload over a file the folder already has: overwrite (always or on a condition), resume, rename or skip. */
+/** An upload or download over a file the target already has: overwrite (always or on a condition), resume, rename or skip. */
 function UploadConflictDialog() {
   const open = ui.uploadConflict;
   const narrow = compact();
@@ -1188,8 +1307,8 @@ function UploadConflictDialog() {
         <Row gap={20} align="start" style={{ direction: narrow ? "column" : "row" }}>
           <Column gap={14} flex={1} style={{ minWidth: 0 }}>
             <Text size={13} color={color.text}>{t("The file already exists. Choose an action.")}</Text>
-            <FileFactsView label={t("Source file")} path={open.local} facts={open.source} />
-            <FileFactsView label={t("Target file")} path={open.remote} facts={open.target} />
+            <FileFactsView label={t("Source file")} path={open.direction === "up" ? open.local : open.remote} facts={open.source} />
+            <FileFactsView label={t("Target file")} path={open.direction === "up" ? open.remote : open.local} facts={open.target} />
           </Column>
           <Column gap={8} flex={1.3} style={{ minWidth: 0 }}>
             <Column gap={2} style={{ padding: 6, radius: radius.panel, borderColor: color.line, borderWidth: 1 }}>
@@ -1226,9 +1345,12 @@ export function FileOverlays() {
     <>
       <FileMenu />
       <PermissionsDialog />
+      <RemoteSearchDialog />
       <PromptDialog />
       <DeleteDialog />
       <UploadConflictDialog />
+      <LocalOverlays />
+      <EditedFileDialog />
     </>
   );
 }

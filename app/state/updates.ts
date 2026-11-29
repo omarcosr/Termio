@@ -1,7 +1,7 @@
 import { checkForUpdate, openExternal, type Update } from "@tarve/core";
 import type { canInstallUpdate, downloadUpdate, installUpdate } from "@tarve/core";
 import pkg from "../../package.json";
-import { refresh, toast } from "./store";
+import { refresh, saveQueues, toast } from "./store";
 import { t } from "../i18n";
 
 /**
@@ -134,6 +134,8 @@ export async function applyUpdate(): Promise<void> {
         refresh();
       },
     });
+    // Installing ends this process to start the new version.
+    saveQueues();
     installer.install(file);
   } catch (error) {
     updates.state = "error";
