@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { answerConflict, closeTab, downloadEntries, dropOnNewTab, dropOnPane, dropOnTab, editorLaunch, fileUri, freeName, freePath, joinPath, localName, movableEntries, parseQuickConnect, planUpload, queueFor, restoreTransfers, resumeOffset, retryTransfer, saveDownload, saveQueues, shortTitle, startDrag, takeKept, ui, unfinishedTransfers, type FilesInfo, type Transfer } from "./store";
 import { size, transferRate } from "../views/Files";
+import { listen } from "./store";
+import { dispatchCoreEvent } from "../core/events";
 
 describe("quick connect", () => {
   test("reads user, host and port", () => {
@@ -403,5 +405,28 @@ describe("labels", () => {
     expect(size(2310)).toBe("2.3 KB");
     expect(size(21_004_288)).toBe("20 MB");
     expect(size(5 * 1024 ** 4)).toBe("5.0 TB");
+  });
+});
+
+describe("installing a font", () => {
+  test("a finished install leaves the font picked meanwhile in place, and stays busy until the list catches up", () => {
+    ui.fonts = [
+      { name: "Consolas", family: "Consolas", weight: 400, installed: true, installable: false },
+      { name: "Fira Mono Medium", family: "Fira Mono", weight: 500, installed: false, installable: true },
+    ];
+    ui.appearance = { ...ui.appearance, fontFamily: "Consolas", fontWeight: 400 };
+    const off = listen();
+    dispatchCoreEvent({ type: "font.install", name: "Fira Mono Medium", state: "done" });
+    off();
+    expect([ui.appearance.fontFamily, ui.appearance.fontWeight]).toEqual(["Consolas", 400]);
+    expect(ui.fontInstall["Fira Mono Medium"]?.state).toBe("done");
+  });
+
+  test("a cancelled install is forgotten", () => {
+    ui.fontInstall = { "Fira Code": { state: "downloading", received: 10, total: 100 } };
+    const off = listen();
+    dispatchCoreEvent({ type: "font.install", name: "Fira Code", state: "cancelled" });
+    off();
+    expect(ui.fontInstall["Fira Code"]).toBeUndefined();
   });
 });

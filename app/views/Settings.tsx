@@ -1,6 +1,6 @@
 import { Column, Modal, Pressable, Row, Scroll, Select, Text, viewport } from "@tarve/core";
 import { applyUpdate, canSelfUpdate, checkUpdates, openPage, releasePage, updates, updatesConfigured, version } from "../state/updates";
-import { AUDIT_CATEGORIES, auditCategoryOn, concurrentTransfers, defaultDownloadFolder, dialogs, saveAppearance, saveAuditSettings, saveTransferSettings, setFingerprint, refresh, ui, type Appearance } from "../state/store";
+import { AUDIT_CATEGORIES, auditCategoryOn, concurrentTransfers, defaultDownloadFolder, dialogs, cancelFontInstall, chosenFont, installFont, saveAppearance, saveAuditSettings, saveTransferSettings, setFingerprint, refresh, ui, type Appearance, type FontEntry } from "../state/store";
 import { Glyph, type IconId } from "../ui/icons";
 import { Action, ANDROID, compact, dialogWidth, IconAction, mono, relativeTime, Segments, TextField, touch, WINDOWS } from "../ui/kit";
 import { clashLabel, comboText, conflicts, resetShortcut, resetShortcuts, setTerminalShift, SHORTCUTS, shortcuts, startRecording, stopRecording, worksInTabs, type ShortcutAction } from "../state/shortcuts";
@@ -9,10 +9,46 @@ import { t, type LanguageChoice } from "../i18n";
 import { CONFLICT_LABELS } from "./Files";
 import { addNameFilter, nameFilters, removeNameFilter, toggleNameFilter } from "../state/filters";
 
-/** Android ships few monospace faces; the desktop list names fonts it never has. */
-const ANDROID_FAMILIES = ["Droid Sans Mono", "Cutive Mono"];
-const DESKTOP_FAMILIES = ["Cascadia Mono", "Cascadia Code", "Consolas", "JetBrains Mono", "Fira Code", "Source Code Pro", "Ubuntu Mono", "DejaVu Sans Mono", "Lucida Console", "Courier New"];
-const FAMILIES = ANDROID ? ANDROID_FAMILIES : DESKTOP_FAMILIES;
+/**
+ * The catalog and the installed families, by name. A missing one would fall back to another font,
+ * so it says so: installable here, or unavailable. A saved family the picker lacks stays listed, marked.
+ */
+export function fontOptions(current: string, weight: number | undefined, fonts: readonly FontEntry[] = ui.fonts): { value: string; label: string }[] {
+  const options = fonts.map(font => ({
+    value: font.name,
+    label: font.installed ? font.name : font.installable ? t("{family} (not installed)", { family: font.name }) : t("{family} (unavailable)", { family: font.name }),
+  }));
+  if (current && !chosenFont(current, weight, fonts)) options.unshift({ value: current, label: t("{family} (not installed)", { family: current }) });
+  return options;
+}
+
+function pickFont(name: string): void {
+  const font = ui.fonts.find(entry => entry.name === name);
+  if (font) saveAppearance({ fontFamily: font.family, fontWeight: font.weight });
+}
+
+/** Under the picker while the chosen font is missing: why, and the install with its progress. */
+function FontInstallRow({ appearance }: { appearance: Appearance }) {
+  const font = chosenFont(appearance.fontFamily, appearance.fontWeight);
+  if (!font || font.installed) return null;
+  const install = ui.fontInstall[font.name];
+  if (!font.installable) return <Text size={12} color={color.faint} style={{ padding: { top: 10, bottom: 6 } }}>{t("This font cannot be installed on this device.")}</Text>;
+  const installing = install?.state === "installing" || install?.state === "done";
+  const status = install?.state === "downloading"
+    ? install.total ? t("Downloading… {percent}%", { percent: Math.floor((install.received ?? 0) * 100 / install.total) }) : t("Downloading…")
+    : installing ? t("Installing…") : install?.state === "error" ? install.message ?? t("could not start") : t("Not installed on this device.");
+  return (
+    <Row gap={10} align="center" style={{ padding: { top: 10, bottom: 6 } }}>
+      <Text size={12} color={install?.state === "error" ? color.danger : color.faint} style={{ flex: 1, minWidth: 0 }}>{status}</Text>
+      {/* Once the files go in place an install runs to its end (or rolls back): no cancelling it. */}
+      {install?.state === "downloading" ? (
+        <Action label={t("Cancel")} icon="x" onClick={() => cancelFontInstall(font.name)} />
+      ) : (
+        <Action label={install?.state === "error" ? t("Try again") : t("Install")} icon="download" busy={installing} disabled={installing} onClick={() => installFont(font.name)} />
+      )}
+    </Row>
+  );
+}
 
 const SIZES = [11, 12, 13, 14, 15, 16, 18, 20];
 
@@ -120,7 +156,7 @@ function ThemeSwatch({ theme, selected, narrow }: { theme: (typeof THEMES)[numbe
 
 function Preview({ appearance, scheme }: { appearance: Appearance; scheme: (typeof THEMES)[number] }) {
   const [background, foreground, red, green, , blue] = scheme.colors;
-  const line = (parts: [string, string][]) => <Row>{parts.map(([text, tint], index) => <Text key={index} size={appearance.fontSize} color={tint} style={{ fontFamily: appearance.fontFamily, whiteSpace: "pre" }}>{text}</Text>)}</Row>;
+  const line = (parts: [string, string][]) => <Row>{parts.map(([text, tint], index) => <Text key={index} size={appearance.fontSize} weight={appearance.fontWeight ?? 400} color={tint} style={{ fontFamily: appearance.fontFamily, whiteSpace: "pre" }}>{text}</Text>)}</Row>;
   return (
     <Column gap={2} style={{ padding: appearance.padding + 10, radius: 10, background: background!, borderColor: color.line, borderWidth: 1 }}>
       {line([["root@server", green!], [":", foreground!], ["~", blue!], ["$ ls -la", foreground!]])}
@@ -420,8 +456,9 @@ export function Settings() {
                     )}
                   </Setting>
                   <Setting label={t("Font")} hint={t("Falls back to the next monospace font when missing here.")}>
-                    <Select style={{ width: narrow ? "100%" : 220 }} id="font-family" value={FAMILIES.includes(appearance.fontFamily) ? appearance.fontFamily : FAMILIES[0]} options={FAMILIES.map(family => ({ value: family, label: family }))} onValueChange={fontFamily => saveAppearance({ fontFamily })} />
+                    <Select style={{ width: narrow ? "100%" : 220 }} id="font-family" value={chosenFont(appearance.fontFamily, appearance.fontWeight)?.name ?? appearance.fontFamily} options={fontOptions(appearance.fontFamily, appearance.fontWeight)} onValueChange={pickFont} />
                   </Setting>
+                  <FontInstallRow appearance={appearance} />
                   <Setting label={t("Size")}>
                     <Segments value={String(appearance.fontSize)} options={SIZES.map(size => ({ value: String(size), label: String(size) }))} onChange={value => saveAppearance({ fontSize: Number(value) })} />
                   </Setting>

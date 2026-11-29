@@ -228,6 +228,10 @@ export const ui = store({
   auditRuns: {} as Record<string, AuditRun>,
   auditOpen: undefined as string | undefined,
   appearance: { fontFamily: "Cascadia Mono", fontSize: 13, theme: "termio", cursor: "block", padding: 6, shell: "" } as Appearance,
+  /** The font picker's choices: the built-in catalog and the monospace families installed here; empty until read. */
+  fonts: [] as FontEntry[],
+  /** Catalog fonts being installed (or whose install failed), by name. */
+  fontInstall: {} as Record<string, FontInstall>,
   paletteOpen: false,
   /** An error nothing else handled, shown in a dialog instead of closing the app. */
   fault: undefined as { message: string; detail: string } | undefined,
@@ -2204,6 +2208,9 @@ export function listen(): () => void {
       if (state === "error") toast(t("Agent install on {name} failed", { name }), "error");
       break;
     }
+    case "font.install":
+      fontInstallEvent(event);
+      break;
     case "audit": {
       const host = String(event.host);
       const state = String(event.state) as AuditRun["state"];
@@ -2300,6 +2307,8 @@ export function listen(): () => void {
 
 export interface Appearance {
   fontFamily: string;
+  /** The weight of the family's regular text: 500 for a "Medium" catalog font; missing is 400. */
+  fontWeight?: number;
   fontSize: number;
   theme: string;
   cursor: "block" | "beam" | "underline";
@@ -2326,6 +2335,74 @@ export function loadAppearance(): void {
   const saved = attempt(() => core().call<{ records: VaultRecord<Partial<Appearance>>[] }>({ op: "records.list", kind: "settings" }))?.records.find(record => record.id === "appearance");
   ui.appearance = { ...DEFAULT_APPEARANCE, ...saved?.data };
   applyAppearance();
+  loadFonts();
+}
+
+/** One choice of the font picker (the core's `terminal.fonts`). */
+export interface FontEntry {
+  name: string;
+  family: string;
+  weight: number;
+  installed: boolean;
+  /** Missing here, and this device can download and install it. */
+  installable: boolean;
+}
+
+export interface FontInstall {
+  /** "done" lasts until the picker's list shows the font installed. */
+  state: "downloading" | "installing" | "done" | "error";
+  received?: number;
+  total?: number;
+  message?: string;
+}
+
+/** The picker's entry for a saved family and weight, if it offers one. */
+export function chosenFont(family: string, weight: number | undefined, fonts: readonly FontEntry[] = ui.fonts): FontEntry | undefined {
+  return fonts.find(font => font.family.toLowerCase() === family.toLowerCase() && font.weight === (weight ?? 400));
+}
+
+function loadFonts(): Promise<void> {
+  return attemptAsync<{ fonts: FontEntry[] }>({ op: "terminal.fonts" }).then(found => {
+    if (found) { ui.fonts = found.fonts; render(); }
+  });
+}
+
+/** Downloads and installs a catalog font; `font.install` events report progress, and the font is applied once installed if it is still the chosen one. */
+export function installFont(name: string): void {
+  ui.fontInstall = { ...ui.fontInstall, [name]: { state: "downloading" } };
+  if (attempt(() => core().call({ op: "terminal.installFont", name })) === undefined) {
+    ui.fontInstall = { ...ui.fontInstall, [name]: { state: "error", message: ui.error ?? t("could not start") } };
+  }
+  render();
+}
+
+export function cancelFontInstall(name: string): void {
+  attempt(() => core().call({ op: "terminal.cancelFontInstall", name }));
+}
+
+function forgetFontInstall(name: string): void {
+  const { [name]: _, ...rest } = ui.fontInstall;
+  ui.fontInstall = rest;
+}
+
+function fontInstallEvent(event: Record<string, unknown>): void {
+  const name = String(event.name);
+  if (event.state === "cancelled") {
+    forgetFontInstall(name);
+    return;
+  }
+  const state = String(event.state) as FontInstall["state"];
+  const total = typeof event.total === "number" ? event.total : undefined;
+  ui.fontInstall = { ...ui.fontInstall, [name]: { state, received: Number(event.received ?? 0), total, message: event.message === undefined ? undefined : String(event.message) } };
+  if (state === "error") toast(t("Installing {name} failed", { name }), "error");
+  if (state === "done") {
+    // Someone may have picked another font while it downloaded: theirs stays.
+    if (chosenFont(ui.appearance.fontFamily, ui.appearance.fontWeight)?.name === name) applyAppearance();
+    void loadFonts().then(() => {
+      if (ui.fontInstall[name]?.state === "done") forgetFontInstall(name);
+      render();
+    });
+  }
 }
 
 /** Shows an appearance without saving it (a pinch in progress); saveAppearance keeps it. */

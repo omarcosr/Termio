@@ -24,6 +24,20 @@ impl DirectWrite {
         Some(Self { factory, faces: HashMap::new() })
     }
 
+    /// The user's text gamma and ClearType contrast (ClearType Tuner), to blend raw coverage the
+    /// way DirectWrite blends its own text; Windows' defaults when they cannot be read.
+    pub fn contrast(&self) -> crate::canvas::TextContrast {
+        // SAFETY: plain getters on a params object created here.
+        let read = unsafe { self.factory.CreateRenderingParams() }.ok().map(|params| unsafe { (params.GetGamma(), params.GetEnhancedContrast()) });
+        let (gamma, enhanced) = read.unwrap_or((1.8, 0.5));
+        crate::canvas::TextContrast::new(gamma, enhanced)
+    }
+
+    /// Drops the faces: the slots they were cached under now name other fonts.
+    pub fn clear(&mut self) {
+        self.faces.clear();
+    }
+
     fn face(&mut self, slot: usize, path: &Path, index: u32, bold: bool, italic: bool) -> Option<IDWriteFontFace> {
         self.faces
             .entry((slot, bold, italic))
@@ -70,9 +84,12 @@ impl DirectWrite {
         // SAFETY: the run's arrays outlive the analysis; the face reference is released below.
         let result = unsafe {
             (|| {
+                // ClearType smoothing across only: the symmetric mode also smooths vertically,
+                // which smears every horizontal stroke (the bar of an E, the top of a T) over two
+                // grey pixel rows and reads as blurry text.
                 let analysis = self
                     .factory
-                    .CreateGlyphRunAnalysis(&run, 1.0, None, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_MEASURING_MODE_NATURAL, 0.0, 0.0)
+                    .CreateGlyphRunAnalysis(&run, 1.0, None, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0.0, 0.0)
                     .ok()?;
                 let bounds = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1).ok()?;
                 let (width, height) = ((bounds.right - bounds.left).max(0) as u32, (bounds.bottom - bounds.top).max(0) as u32);

@@ -14,3 +14,5 @@ mod dwrite;
 pub use canvas::{Canvas, Rect, Rgb};
 pub use presenter::{Opener, PresentError, Presenter, SurfaceKind, open_presenter};
 pub use raster::{FontMetrics, Fonts, Glyph, GlyphStyle};
+#[cfg(windows)]
+pub use raster::user_fonts_dir;

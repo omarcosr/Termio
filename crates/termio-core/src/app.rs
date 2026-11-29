@@ -437,9 +437,13 @@ pub fn call(operation: &str, request: &Value) -> Option<Result<Value, String>> {
             let cloudflare = termio_sync::cloudflare::Cloudflare::new(text(request, "token")?);
             cloudflare.create_bucket(text(request, "account")?, text(request, "name")?).map(|_| json!({}))
         })(),
+        "terminal.fonts" => Ok(json!({ "fonts": crate::fontcatalog::list() })),
+        "terminal.installFont" => text(request, "name").and_then(crate::fontcatalog::start_install),
+        "terminal.cancelFontInstall" => text(request, "name").and_then(crate::fontcatalog::cancel_install),
         "terminal.appearance" => {
             let family = request["fontFamily"].as_str().map(str::trim).filter(|family| !family.is_empty());
-            crate::surface::fonts().lock().unwrap_or_else(|p| p.into_inner()).set_family(family);
+            let weight = request["fontWeight"].as_u64().map_or(400, |weight| weight.clamp(100, 900) as u16);
+            crate::surface::fonts().lock().unwrap_or_else(|p| p.into_inner()).set_family(family, weight);
             if let Some(size) = request["fontSize"].as_f64() {
                 crate::terminal::set_font_size(size as f32);
             }

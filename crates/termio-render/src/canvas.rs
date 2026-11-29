@@ -50,6 +50,62 @@ pub struct Canvas {
     pixels: Vec<u8>,
 }
 
+/// DirectWrite's blending of ClearType text, for coverage taken raw from `CreateAlphaTexture`:
+/// the enhanced contrast and gamma of the user's text settings, as Windows Terminal applies them
+/// (github.com/lhecker/dwrite-hlsl, MIT). Without it light text on a dark background reads washed
+/// out and soft.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextContrast {
+    ratios: [f32; 4],
+    enhanced_contrast: f32,
+}
+
+/// DirectWrite's alpha-correction ratios for a gamma-encoded target, gamma 1.0 to 2.2 by tenths
+/// (already divided by 4, as DirectWrite keeps them).
+const GAMMA_RATIOS: [[f32; 4]; 13] = [
+    [0.0000 / 4.0, -0.0000 / 4.0, 0.0000 / 4.0, -0.0000 / 4.0],
+    [0.0166 / 4.0, -0.0807 / 4.0, 0.2227 / 4.0, -0.0751 / 4.0],
+    [0.0350 / 4.0, -0.1760 / 4.0, 0.4325 / 4.0, -0.1370 / 4.0],
+    [0.0543 / 4.0, -0.2821 / 4.0, 0.6302 / 4.0, -0.1876 / 4.0],
+    [0.0739 / 4.0, -0.3963 / 4.0, 0.8167 / 4.0, -0.2287 / 4.0],
+    [0.0933 / 4.0, -0.5161 / 4.0, 0.9926 / 4.0, -0.2616 / 4.0],
+    [0.1121 / 4.0, -0.6395 / 4.0, 1.1588 / 4.0, -0.2877 / 4.0],
+    [0.1300 / 4.0, -0.7649 / 4.0, 1.3159 / 4.0, -0.3080 / 4.0],
+    [0.1469 / 4.0, -0.8911 / 4.0, 1.4644 / 4.0, -0.3234 / 4.0],
+    [0.1627 / 4.0, -1.0170 / 4.0, 1.6051 / 4.0, -0.3347 / 4.0],
+    [0.1773 / 4.0, -1.1420 / 4.0, 1.7385 / 4.0, -0.3426 / 4.0],
+    [0.1908 / 4.0, -1.2652 / 4.0, 1.8650 / 4.0, -0.3476 / 4.0],
+    [0.2031 / 4.0, -1.3864 / 4.0, 1.9851 / 4.0, -0.3501 / 4.0],
+];
+
+impl TextContrast {
+    /// From the system's text rendering `gamma` (1.8 unless tuned) and ClearType `enhanced_contrast` (0.5).
+    pub fn new(gamma: f32, enhanced_contrast: f32) -> Self {
+        let norm13 = (0x10000 as f64 / (255.0 * 255.0) * 4.0) as f32;
+        let norm24 = (0x100 as f64 / 255.0 * 4.0) as f32;
+        let index = ((gamma * 10.0 + 0.5) as i32).clamp(10, 22) as usize - 10;
+        let row = GAMMA_RATIOS[index];
+        Self { ratios: [norm13 * row[0], norm24 * row[1], norm13 * row[2], norm24 * row[3]], enhanced_contrast: enhanced_contrast.max(0.0) }
+    }
+
+    /// The contrast for text of `color`: full for dark text, none for light text (DirectWrite's
+    /// light-on-dark adjustment), whose edges the gamma correction in `blend` lifts instead.
+    pub fn boost(&self, color: Rgb) -> f32 {
+        let lightness = (0.30 * color.0 as f32 + 0.59 * color.1 as f32 + 0.11 * color.2 as f32) / 255.0;
+        self.enhanced_contrast * (lightness * -4.0 + 3.0).clamp(0.0, 1.0)
+    }
+
+    /// One channel of `ink` over `under` at raw coverage `coverage`, with `k` from `boost`.
+    pub fn blend(&self, ink: u8, under: u8, coverage: u8, k: f32) -> u8 {
+        let a = coverage as f32 / 255.0;
+        let a = a * (k + 1.0) / (a * k + 1.0);
+        let f = ink as f32 / 255.0;
+        let [g0, g1, g2, g3] = self.ratios;
+        let a = (a + a * (1.0 - a) * ((g0 * f + g1) * a + (g2 * f + g3))).clamp(0.0, 1.0);
+        (under as f32 + (ink as f32 - under as f32) * a).round() as u8
+    }
+}
+
 /// sRGB byte → linear light in 12 bits, and linear light (12 bits) → sRGB byte.
 fn gamma_tables() -> &'static ([u16; 256], [u8; 4096]) {
     static TABLES: std::sync::OnceLock<([u16; 256], [u8; 4096])> = std::sync::OnceLock::new();
@@ -152,23 +208,27 @@ impl Canvas {
         }
     }
 
-    /// Blends RGBA subpixel coverage of `color`: each channel by its own sample, in linear light.
-    pub fn draw_subpixel(&mut self, glyph: Rect, mask: &[u8], color: Rgb, clip: Rect) {
+    /// Blends RGBA subpixel coverage of `color`, each channel by its own sample. With `contrast`,
+    /// the raw coverage gets the gamma and contrast correction DirectWrite applies to its own text.
+    pub fn draw_subpixel(&mut self, glyph: Rect, mask: &[u8], color: Rgb, clip: Rect, contrast: Option<&TextContrast>) {
         let area = glyph.intersect(clip).intersect(self.bounds());
         if area.is_empty() || mask.len() < glyph.w as usize * glyph.h as usize * 4 {
             return;
         }
+        let k = contrast.map_or(0.0, |contrast| contrast.boost(color));
         let mix = |ink: u8, under: u8, a: u8| -> u8 {
             match a {
                 0 => under,
                 255 => ink,
-                _ => {
-                    // Straight sRGB mixing, as GDI and DirectWrite's own blending of light text
-                    // on dark backgrounds effectively do: linear-light mixing makes light strokes
-                    // swell and looked bold and smeared.
-                    let a = a as u32;
-                    ((ink as u32 * a + under as u32 * (255 - a) + 127) / 255) as u8
-                }
+                _ => match contrast {
+                    Some(contrast) => contrast.blend(ink, under, a, k),
+                    // Straight sRGB mixing, as GDI does: linear-light mixing makes light strokes
+                    // swell and look bold and smeared.
+                    None => {
+                        let a = a as u32;
+                        ((ink as u32 * a + under as u32 * (255 - a) + 127) / 255) as u8
+                    }
+                },
             }
         };
         let stride = self.width as usize * 4;
@@ -214,6 +274,29 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neutral_text_settings_blend_like_a_plain_mix() {
+        let neutral = TextContrast::new(1.0, 0.0);
+        for coverage in [1u8, 64, 128, 200, 254] {
+            let plain = ((255u32 * coverage as u32 + 127) / 255) as u8;
+            assert!(neutral.blend(255, 0, coverage, neutral.boost(Rgb(255, 255, 255))).abs_diff(plain) <= 1, "coverage {coverage}");
+        }
+    }
+
+    #[test]
+    fn light_text_on_dark_gets_the_contrast_windows_gives_it() {
+        let windows = TextContrast::new(1.8, 0.5);
+        let k = windows.boost(Rgb(230, 230, 230));
+        assert_eq!(k, 0.0, "light text gets no contrast boost");
+        assert_eq!(windows.boost(Rgb(20, 20, 20)), 0.5, "dark text gets the full boost");
+        // A partly covered edge of a light stroke over black ends up brighter than a plain mix,
+        // through the gamma correction: the washed-out, blurry look came from leaving it out.
+        let plain = ((230u32 * 128 + 127) / 255) as u8;
+        assert!(windows.blend(230, 0, 128, k) > plain);
+        assert_eq!(windows.blend(230, 0, 0, k), 0);
+        assert_eq!(windows.blend(230, 0, 255, k), 230);
+    }
 
     #[test]
     fn rect_union_and_intersection() {

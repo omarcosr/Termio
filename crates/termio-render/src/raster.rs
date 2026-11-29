@@ -24,6 +24,12 @@ const FALLBACK: &[&str] = &[
     "Segoe UI",
 ];
 
+/// Where fonts installed for this user alone go: the folder fontdb reads them from.
+#[cfg(windows)]
+pub fn user_fonts_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("USERPROFILE").map(|home| std::path::PathBuf::from(home).join(r"AppData\Local\Microsoft\Windows\Fonts"))
+}
+
 const SYNTHETIC_BOLD: u8 = 1;
 const SYNTHETIC_ITALIC: u8 = 2;
 
@@ -91,6 +97,8 @@ struct Resolved {
 pub struct Fonts {
     db: fontdb::Database,
     family: Option<String>,
+    /// The weight of the regular text (bold text is at least 700): 500 picks "Medium" faces.
+    weight: u16,
     faces: Vec<Face>,
     loaded: HashMap<fontdb::ID, usize>,
     /// The terminal face per style and what it has to fake.
@@ -101,11 +109,18 @@ pub struct Fonts {
     scale: ScaleContext,
     #[cfg(windows)]
     dwrite: Option<crate::dwrite::DirectWrite>,
+    /// How DirectWrite would blend its ClearType coverage: there is none without DirectWrite.
+    contrast: Option<crate::canvas::TextContrast>,
 }
 
 impl Fonts {
     /// Loads the system fonts; `family` is preferred over the built-in monospace list.
     pub fn new(family: Option<&str>) -> Self {
+        Self::with_database(Self::system_database(), family)
+    }
+
+    /// The system fonts, read from disk: slow, so build it before taking the lock on shared fonts.
+    pub fn system_database() -> fontdb::Database {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
         // fontdb knows no Android font directories: without these the terminal had no font at
@@ -118,13 +133,20 @@ impl Fonts {
             db.set_monospace_family("Droid Sans Mono");
             db.set_sans_serif_family("Roboto");
         }
-        Self::with_database(db, family)
+        db
     }
 
     pub fn with_database(db: fontdb::Database, family: Option<&str>) -> Self {
+        #[cfg(windows)]
+        let dwrite = crate::dwrite::DirectWrite::new();
+        #[cfg(windows)]
+        let contrast = dwrite.as_ref().map(crate::dwrite::DirectWrite::contrast);
+        #[cfg(not(windows))]
+        let contrast = None;
         Self {
             db,
             family: family.map(str::to_owned),
+            weight: 400,
             faces: Vec::new(),
             loaded: HashMap::new(),
             primary: [None; 4],
@@ -133,20 +155,62 @@ impl Fonts {
             glyphs: HashMap::new(),
             scale: ScaleContext::new(),
             #[cfg(windows)]
-            dwrite: crate::dwrite::DirectWrite::new(),
+            dwrite,
+            contrast,
         }
     }
 
-    /// Switches the terminal family; cached glyphs of the old one are dropped.
-    pub fn set_family(&mut self, family: Option<&str>) {
+    /// The monospace families installed here that have Latin letters, sorted: what the font
+    /// picker can offer (CJK extension faces are monospace too, but hold no letters to type).
+    pub fn monospace_families(&self) -> Vec<String> {
+        let mut families: Vec<String> = self
+            .db
+            .faces()
+            .filter(|face| face.monospaced && self.covers(face.id, 'M') && self.covers(face.id, 'a'))
+            .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+            .collect();
+        families.sort_by_key(|name| name.to_lowercase());
+        families.dedup();
+        families
+    }
+
+    /// Whether a face of `family` at exactly `weight` is installed (Latin, like the picker's list).
+    pub fn has_face(&self, family: &str, weight: u16) -> bool {
+        self.db.faces().any(|face| {
+            face.weight.0 == weight
+                && face.style == fontdb::Style::Normal
+                && face.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(family))
+                && self.covers(face.id, 'M')
+        })
+    }
+
+    /// Switches the terminal family and weight; cached glyphs of the old ones are dropped.
+    pub fn set_family(&mut self, family: Option<&str>, weight: u16) {
         // Every appearance change sends the family: an unchanged one keeps its glyphs.
-        if self.family.as_deref() == family {
+        if self.family.as_deref() == family && self.weight == weight {
             return;
         }
         self.family = family.map(str::to_owned);
+        self.weight = weight;
         self.primary = [None; 4];
         self.resolved.clear();
         self.glyphs.clear();
+    }
+
+    /// Replaces the font database (fonts installed since start become usable); every face and
+    /// glyph of the old one is dropped.
+    pub fn reload_with(&mut self, db: fontdb::Database) {
+        self.db = db;
+        self.faces.clear();
+        self.loaded.clear();
+        self.primary = [None; 4];
+        self.fallback.clear();
+        self.resolved.clear();
+        self.glyphs.clear();
+        #[cfg(windows)]
+        if let Some(dwrite) = self.dwrite.as_mut() {
+            dwrite.clear();
+        }
     }
 
     fn load(&mut self, id: fontdb::ID) -> Option<usize> {
@@ -181,7 +245,7 @@ impl Fonts {
         families.push(fontdb::Family::Monospace);
         let query = fontdb::Query {
             families: &families,
-            weight: if style.bold { fontdb::Weight::BOLD } else { fontdb::Weight::NORMAL },
+            weight: fontdb::Weight(if style.bold { self.weight.max(fontdb::Weight::BOLD.0) } else { self.weight }),
             stretch: fontdb::Stretch::Normal,
             style: if style.italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
         };
@@ -316,6 +380,7 @@ impl Fonts {
     /// Draws `ch` with its origin at the left of the cell whose top-left corner is (`x`, `y`).
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, canvas: &mut Canvas, ch: char, style: GlyphStyle, metrics: &FontMetrics, x: i32, y: i32, color: Rgb, clip: Rect) {
+        let contrast = self.contrast;
         let Some(glyph) = self.glyph(ch, style, metrics.size) else {
             return;
         };
@@ -323,7 +388,7 @@ impl Fonts {
         if glyph.color {
             canvas.draw_rgba(area, &glyph.data, clip);
         } else if glyph.subpixel {
-            canvas.draw_subpixel(area, &glyph.data, color, clip);
+            canvas.draw_subpixel(area, &glyph.data, color, clip, contrast.as_ref());
         } else {
             canvas.draw_mask(area, &glyph.data, color, clip);
         }
@@ -333,6 +398,68 @@ impl Fonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_monospace_families_are_listed_once_and_sorted() {
+        let fonts = Fonts::new(None);
+        let families = fonts.monospace_families();
+        assert!(!families.is_empty(), "this system has monospace fonts");
+        let mut sorted = families.clone();
+        sorted.sort_by_key(|name| name.to_lowercase());
+        sorted.dedup();
+        assert_eq!(families, sorted);
+    }
+
+    fn primary_weight(fonts: &mut Fonts, style: GlyphStyle) -> u16 {
+        let (slot, _) = fonts.primary(style).expect("a terminal face");
+        let id = fonts.loaded.iter().find(|&(_, &loaded)| loaded == slot).map(|(&id, _)| id).unwrap();
+        fonts.db.face(id).unwrap().weight.0
+    }
+
+    /// "Test Mono" in regular, medium and bold faces, each the data of one system monospace font.
+    fn test_mono() -> fontdb::Database {
+        let system = Fonts::new(None);
+        let face = system.db.faces().find(|face| face.monospaced && system.covers(face.id, 'M')).expect("this system has a Latin monospace font");
+        let data: Vec<u8> = system.db.with_face_data(face.id, |data, _| data.to_vec()).unwrap();
+        let (index, data) = (face.index, std::sync::Arc::new(data));
+        let mut db = fontdb::Database::new();
+        for weight in [400, 500, 700] {
+            db.push_face_info(fontdb::FaceInfo {
+                id: fontdb::ID::dummy(),
+                source: fontdb::Source::Binary(data.clone()),
+                index,
+                families: vec![("Test Mono".into(), fontdb::Language::English_UnitedStates)],
+                post_script_name: format!("TestMono-{weight}"),
+                style: fontdb::Style::Normal,
+                weight: fontdb::Weight(weight),
+                stretch: fontdb::Stretch::Normal,
+                monospaced: true,
+            });
+        }
+        db
+    }
+
+    #[test]
+    fn a_medium_weight_draws_the_medium_face_and_bold_stays_bold() {
+        let mut fonts = Fonts::with_database(test_mono(), Some("Test Mono"));
+        assert!(fonts.has_face("Test Mono", 500) && !fonts.has_face("Test Mono", 600));
+        assert_eq!(primary_weight(&mut fonts, GlyphStyle::default()), 400);
+        fonts.set_family(Some("Test Mono"), 500);
+        assert_eq!(primary_weight(&mut fonts, GlyphStyle::default()), 500);
+        assert_eq!(primary_weight(&mut fonts, GlyphStyle { bold: true, italic: false }), 700);
+        fonts.set_family(Some("Test Mono"), 400);
+        assert_eq!(primary_weight(&mut fonts, GlyphStyle::default()), 400, "going back to regular drops the medium face");
+    }
+
+    #[test]
+    fn reloading_finds_fonts_added_since_and_forgets_the_old_faces() {
+        let mut fonts = Fonts::with_database(fontdb::Database::new(), None);
+        assert!(fonts.monospace_families().is_empty());
+        fonts.metrics(16.0);
+        fonts.reload_with(Fonts::system_database());
+        assert!(!fonts.monospace_families().is_empty());
+        assert!(fonts.glyph('A', GlyphStyle::default(), 16.0).is_some(), "the reloaded fonts draw");
+    }
 
     #[test]
     fn system_monospace_font_gives_a_grid_and_glyphs() {

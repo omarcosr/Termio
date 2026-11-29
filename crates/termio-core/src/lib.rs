@@ -6,6 +6,7 @@ mod audit;
 mod clipboard;
 mod echo;
 mod events;
+mod fontcatalog;
 mod importers;
 mod leveldb;
 mod msg;

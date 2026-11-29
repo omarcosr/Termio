@@ -130,6 +130,13 @@ try {
   ui.view = "hosts";
   ui.settingsOpen = true;
   await shot("settings", true);
+  const [appearance, fonts] = [ui.appearance, ui.fonts];
+  ui.appearance = { ...appearance, fontFamily: "Fira Mono", fontWeight: 500 };
+  ui.fonts = [...fonts.filter(font => font.name !== "Fira Mono Medium"), { name: "Fira Mono Medium", family: "Fira Mono", weight: 500, installed: false, installable: true }];
+  ui.fontInstall["Fira Mono Medium"] = { state: "downloading", received: 90_000, total: 174_000 };
+  await shot("settings-font-installing", true);
+  delete ui.fontInstall["Fira Mono Medium"];
+  [ui.appearance, ui.fonts] = [appearance, fonts];
   const { openSettingsPage } = await import("../app/views/Settings");
   openSettingsPage("security");
   await shot("settings-security-off", true);
