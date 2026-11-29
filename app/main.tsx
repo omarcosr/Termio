@@ -22,7 +22,7 @@ import {
   openLocal,
   setRenderer,
   split,
-  ui, biometrics, closeTermSearch, openTermSearch, releaseFocus, setTermQuery, stepTermSearch, reportFault } from "./state/store";
+  ui, biometrics, closeTermSearch, openTermSearch, setTermQuery, stepTermSearch, reportFault } from "./state/store";
 import { color, font, isLight } from "./ui/tokens";
 import { handleBack, middleClickTab, Root } from "./views/Shell";
 import { cancelPath, closeFileMenu, pressPath } from "./views/Files";
@@ -65,7 +65,7 @@ dialogs.open = async () => (await app.openFilesDialog({ title: t("Upload files")
 dialogs.save = async name => (await app.saveFileDialog({ title: t("Save as"), fileName: name })) ?? undefined;
 dialogs.folder = async title => (await app.openFolderDialog({ title })) ?? undefined;
 dialogs.focus = id => app.focus(id);
-dialogs.settle = ids => app.layoutAsync(ids);
+dialogs.blur = id => app.blur(id);
 biometrics.authenticate = async reason => {
   const result = await authenticate({ reason });
   return { supported: result.supported, success: result.success, error: result.code === "canceled" ? undefined : result.error };
@@ -78,8 +78,7 @@ if (!process.env.TERMIO_SMOKE) startUpdateChecks();
 if (process.env.TERMIO_SMOKE_UPDATE) void checkUpdates(true).then(() => applyUpdate());
 // Smoke test of a built executable: TERMIO_SMOKE=1 with TERMIO_VAULT pointing at a scratch file
 // creates a vault there and opens a local terminal straight away.
-if (process.env.TERMIO_SMOKE) {
-  createVault("termio-smoke-test", "termio-smoke-test");
+if (process.env.TERMIO_SMOKE) void createVault("termio-smoke-test", "termio-smoke-test").then(() => {
   if (process.env.TERMIO_SMOKE_THEME) saveAppearance({ theme: process.env.TERMIO_SMOKE_THEME });
   // TERMIO_SMOKE_SSH="user:password@host:port" opens an SSH session instead, trusting its key.
   const ssh = /^([^:]+):([^@]+)@([^:]+):(\d+)$/.exec(process.env.TERMIO_SMOKE_SSH ?? "");
@@ -93,7 +92,7 @@ if (process.env.TERMIO_SMOKE) {
   } else {
     openLocal();
   }
-}
+});
 app.update();
 
 /**
@@ -118,11 +117,6 @@ function shortcut(event: KeyInput & { id: string | null }): boolean {
     }
     // Everything else typed here belongs to the search field, not to the pane behind it.
     if (!event.ctrlKey && !event.metaKey) return true;
-  }
-  // Escape leaves the host filter: Tarve keeps a field focused until something else takes it.
-  if (key === "escape" && event.id === "host-search") {
-    releaseFocus("host-search");
-    return true;
   }
   const inTerminal = ui.active !== "home";
   const chord = event.ctrlKey && !event.altKey && (inTerminal ? event.shiftKey : true);

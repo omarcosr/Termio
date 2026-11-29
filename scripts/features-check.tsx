@@ -19,13 +19,13 @@ const test = await createTestRenderer(() => <Window title="t" width={900} height
 store.setRenderer(() => test.app.update());
 store.listen();
 store.loadStatus();
-store.createVault("termio-feature-test", "termio-feature-test");
+await store.createVault("termio-feature-test", "termio-feature-test");
 const failures: string[] = [];
 const check = (ok: boolean, what: string) => { console.log(`${ok ? "ok  " : "FAIL"} ${what}`); if (!ok) failures.push(what); };
 
 const scanned = store.scanSshConfig() ?? [];
 check(scanned.length === 2 && scanned[0]!.port === 2222, `ssh config scanned: ${JSON.stringify(scanned)}`);
-store.importSshHosts(scanned, false);
+await store.importSshHosts(scanned, false);
 const web = store.ui.hosts.find(host => host.data.name === "web");
 const db = store.ui.hosts.find(host => host.data.name === "db");
 check(Boolean(web && db && db.data.jump === web.id && db.data.group === "Imported"), "hosts imported, ProxyJump resolved to the web host");

@@ -29,23 +29,19 @@ let pending: string | undefined;
 let shake = 0;
 
 /**
- * Core calls block the UI thread (key derivation, a bucket round trip), so the busy state is
- * drawn first and the action runs a frame later; a failure shakes the error banner.
+ * Shows the busy state while the core works off the UI thread (key derivation, a bucket round
+ * trip); a failure shakes the error banner.
  */
-function run(label: string, action: () => void): void {
+function run(label: string, action: () => Promise<void>): void {
   if (pending) return;
   pending = label;
   ui.error = undefined;
   refresh();
-  setTimeout(() => {
-    try {
-      action();
-    } finally {
-      pending = undefined;
-      if (ui.error) shake++;
-      refresh();
-    }
-  }, 50);
+  void action().finally(() => {
+    pending = undefined;
+    if (ui.error) shake++;
+    refresh();
+  });
 }
 
 function actionLabel(): string {
@@ -61,12 +57,12 @@ function busyLabel(): string {
 }
 
 function submit(): void {
-  run(busyLabel(), () => {
-    if (ui.phase === "create") createVault(form.password, form.confirm);
-    else if (ui.phase === "join" && form.hasVault === undefined) manualCheck();
-    else if (ui.phase === "join" && form.hasVault === false) createSyncedVault(form.password, form.confirm, r2());
-    else if (ui.phase === "join") joinVault(form.password, r2());
-    else unlockVault(form.password);
+  run(busyLabel(), async () => {
+    if (ui.phase === "create") await createVault(form.password, form.confirm);
+    else if (ui.phase === "join" && form.hasVault === undefined) await manualCheck();
+    else if (ui.phase === "join" && form.hasVault === false) await createSyncedVault(form.password, form.confirm, r2());
+    else if (ui.phase === "join") await joinVault(form.password, r2());
+    else await unlockVault(form.password);
     if (ui.phase === "ready") Object.assign(form, { password: "", confirm: "", secretKey: "" });
   });
 }
@@ -86,8 +82,8 @@ function picked(chosen: SyncForm): void {
   run(t("Finding vaults…"), manualCheck);
 }
 
-function manualCheck(): void {
-  form.vaults = listVaults(r2());
+async function manualCheck(): Promise<void> {
+  form.vaults = await listVaults(r2());
   if (form.vaults === undefined) return;
   chooseVault(form.vaults[0] ?? NEW);
 }

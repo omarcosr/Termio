@@ -10,13 +10,14 @@ use crate::session::{KeyEvent, PointerEvent, PointerPhase, registry};
 use crate::surface::Message;
 use crate::terminal::TerminalSession;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, OnceLock, mpsc};
 use termio_render::{SurfaceKind, open_presenter};
 use termio_transport::local::{LocalOptions, LocalPty};
 
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 const UNKNOWN_SESSION: i32 = -1;
 const INVALID: i32 = -2;
@@ -25,6 +26,9 @@ const PANICKED: i32 = -100;
 
 /// A response that did not fit the caller's buffer, kept for `termio_take_response`.
 static OVERFLOW: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+/// Responses of [`termio_call_async`] that did not fit, by the caller's call id: the next async
+/// call may finish before the UI thread takes the previous one.
+static ASYNC_OVERFLOW: Mutex<Option<HashMap<u32, Vec<u8>>>> = Mutex::new(None);
 
 fn guard(body: impl FnOnce() -> i32) -> i32 {
     catch_unwind(AssertUnwindSafe(body)).unwrap_or(PANICKED)
@@ -49,50 +53,42 @@ unsafe fn text<'a>(pointer: *const u8, length: u32) -> Option<&'a str> {
     std::str::from_utf8(unsafe { bytes(pointer, length) }?).ok()
 }
 
-fn respond(response: &Value, out: *mut u8, capacity: u32) -> i32 {
-    let body = response.to_string().into_bytes();
+/// The `{"ok": true, …}` or `{"ok": false, "error": …}` response to a request, as JSON bytes.
+fn respond(request: &[u8]) -> Vec<u8> {
+    let response = match serde_json::from_slice::<Value>(request).map_err(|error| error.to_string()).and_then(|value| call(&value)) {
+        Ok(mut value) => {
+            value["ok"] = json!(true);
+            value
+        }
+        Err(error) => json!({ "ok": false, "error": error }),
+    };
+    response.to_string().into_bytes()
+}
+
+/// Copies `body` to `out` and returns its length; `None` when it does not fit.
+fn write(body: &[u8], out: *mut u8, capacity: u32) -> Option<i32> {
     if out.is_null() || body.len() > capacity as usize {
-        let needed = body.len() as i32;
-        *OVERFLOW.lock().unwrap_or_else(|p| p.into_inner()) = Some(body);
-        return -needed;
+        return None;
     }
     // SAFETY: the caller gave `capacity` writable bytes and the body fits.
     unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), out, body.len()) };
-    body.len() as i32
+    Some(body.len() as i32)
 }
 
-/// Requests that run off the UI thread, one at a time in the order they came, so a save queued
-/// after another lands after it.
-static QUEUE: OnceLock<mpsc::Sender<(u64, Value)>> = OnceLock::new();
-
-fn enqueue(id: u64, request: Value) {
-    let queue = QUEUE.get_or_init(|| {
-        let (sender, receiver) = mpsc::channel::<(u64, Value)>();
-        std::thread::spawn(move || {
-            for (id, request) in receiver {
-                let event = match catch_unwind(AssertUnwindSafe(|| call(&request))) {
-                    Ok(Ok(value)) => json!({ "type": "call.result", "request": id, "ok": true, "value": value }),
-                    Ok(Err(error)) => json!({ "type": "call.result", "request": id, "ok": false, "error": error }),
-                    Err(_) => json!({ "type": "call.result", "request": id, "ok": false, "error": "the core panicked" }),
-                };
-                events::emit(event);
-            }
-        });
-        sender
-    });
-    let _ = queue.send((id, request));
+/// Hands over a kept response: its length, 0 when there is none, or minus its length (and it
+/// stays kept) when `capacity` is still too small.
+fn take(kept: &mut Option<Vec<u8>>, out: *mut u8, capacity: u32) -> i32 {
+    match kept.as_deref().map(|body| (body.len() as i32, write(body, out, capacity))) {
+        None => 0,
+        Some((length, None)) => -length,
+        Some((length, Some(_))) => {
+            *kept = None;
+            length
+        }
+    }
 }
 
 fn call(request: &Value) -> Result<Value, String> {
-    // `{"op": …, "async": <id>}` answers at once; the outcome arrives as `call.result` with that id.
-    if let Some(id) = request["async"].as_u64() {
-        let mut request = request.clone();
-        if let Some(fields) = request.as_object_mut() {
-            fields.remove("async");
-        }
-        enqueue(id, request);
-        return Ok(json!({}));
-    }
     let operation = request["op"].as_str().ok_or("missing op")?;
     match operation {
         "session.open" => {
@@ -170,14 +166,12 @@ pub unsafe extern "C" fn termio_call(request: *const u8, length: u32, out: *mut 
         let Some(request) = (unsafe { bytes(request, length) }) else {
             return INVALID;
         };
-        let response = match serde_json::from_slice::<Value>(request).map_err(|error| error.to_string()).and_then(|value| call(&value)) {
-            Ok(mut value) => {
-                value["ok"] = json!(true);
-                value
-            }
-            Err(error) => json!({ "ok": false, "error": error }),
-        };
-        respond(&response, out, capacity)
+        let body = respond(request);
+        write(&body, out, capacity).unwrap_or_else(|| {
+            let needed = -(body.len() as i32);
+            *OVERFLOW.lock().unwrap_or_else(|p| p.into_inner()) = Some(body);
+            needed
+        })
     })
 }
 
@@ -188,18 +182,45 @@ pub unsafe extern "C" fn termio_call(request: *const u8, length: u32, out: *mut 
 /// `out` points to `capacity` writable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn termio_take_response(out: *mut u8, capacity: u32) -> i32 {
+    guard(|| take(&mut OVERFLOW.lock().unwrap_or_else(|p| p.into_inner()), out, capacity))
+}
+
+/// [`termio_call`] for requests that may take long (saves, bucket round trips): the UI declares it
+/// as a Tarve async symbol, which runs it on the library's worker thread, in order with the other
+/// async calls. A response that does not fit is kept under `call` for [`termio_take_async_response`].
+///
+/// # Safety
+/// As [`termio_call`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termio_call_async(call: u32, request: *const u8, length: u32, out: *mut u8, capacity: u32) -> i32 {
     guard(|| {
-        let mut overflow = OVERFLOW.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(body) = overflow.as_ref() else {
-            return 0;
+        // SAFETY: the caller's contract.
+        let Some(request) = (unsafe { bytes(request, length) }) else {
+            return INVALID;
         };
-        if out.is_null() || body.len() > capacity as usize {
-            return -(body.len() as i32);
+        let body = respond(request);
+        write(&body, out, capacity).unwrap_or_else(|| {
+            let needed = -(body.len() as i32);
+            ASYNC_OVERFLOW.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).insert(call, body);
+            needed
+        })
+    })
+}
+
+/// The response [`termio_call_async`] kept under `call`, as [`termio_take_response`] does.
+///
+/// # Safety
+/// `out` points to `capacity` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termio_take_async_response(call: u32, out: *mut u8, capacity: u32) -> i32 {
+    guard(|| {
+        let mut overflow = ASYNC_OVERFLOW.lock().unwrap_or_else(|p| p.into_inner());
+        let kept = overflow.get_or_insert_with(HashMap::new);
+        let mut body = kept.remove(&call);
+        let length = take(&mut body, out, capacity);
+        if let Some(body) = body {
+            kept.insert(call, body);
         }
-        // SAFETY: the caller gave `capacity` writable bytes and the body fits.
-        unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), out, body.len()) };
-        let length = body.len() as i32;
-        *overflow = None;
         length
     })
 }

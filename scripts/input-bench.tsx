@@ -59,7 +59,7 @@ async function bench(screen: string, id: string) {
 }
 
 await bench("unlock", "master-password");
-store.createVault("correct horse battery staple", "correct horse battery staple");
+await store.createVault("correct horse battery staple", "correct horse battery staple");
 for (let index = 0; index < Number(process.env.HOSTS ?? 40); index++) {
   core().call({ op: "records.put", kind: "host", data: { name: `host ${index}`, address: `10.0.0.${index}`, port: 22, user: "root", group: index % 3 ? "prod" : "dev", color: "slate" } });
 }

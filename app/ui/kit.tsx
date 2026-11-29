@@ -84,8 +84,8 @@ export function Field(props: {
   );
 }
 
-export function TextField(props: { id?: string; value: string; onChange: (value: string) => void; onSubmit?: (value: string) => void; placeholder?: string; type?: InputType; style?: Style; autoFocus?: boolean }) {
-  return <Input id={props.id} autoFocus={props.autoFocus} type={props.type} value={props.value} placeholder={props.placeholder} onChange={props.onChange} onSubmit={value => props.onSubmit?.(value)} style={{ ...inputStyle(), minWidth: 0, ...props.style }} />;
+export function TextField(props: { id?: string; value: string; onChange: (value: string) => void; onSubmit?: (value: string) => void; onEscape?: () => void; placeholder?: string; type?: InputType; style?: Style; autoFocus?: boolean }) {
+  return <Input id={props.id} autoFocus={props.autoFocus} onEscape={props.onEscape} type={props.type} value={props.value} placeholder={props.placeholder} onChange={props.onChange} onSubmit={value => props.onSubmit?.(value)} style={{ ...inputStyle(), minWidth: 0, ...props.style }} />;
 }
 
 type Tone = "primary" | "quiet" | "danger";

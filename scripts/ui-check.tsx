@@ -97,7 +97,7 @@ try {
   ui.phase = "join";
   await shot("join", true);
   ui.phase = "create";
-  store.createVault("correct horse battery", "correct horse battery");
+  await store.createVault("correct horse battery", "correct horse battery");
   await shot("hosts-empty");
 
   const put = (data: Record<string, unknown>) => core().call<{ id: string }>({ op: "records.put", kind: "host", data }).id;

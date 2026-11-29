@@ -13,7 +13,7 @@ const test = await createTestRenderer(() => <Window title="t" width={900} height
 store.setRenderer(() => test.app.update());
 store.listen();
 store.loadStatus();
-store.createVault("termio-smoke-test", "termio-smoke-test");
+await store.createVault("termio-smoke-test", "termio-smoke-test");
 store.openLocal();
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 await sleep(3000);

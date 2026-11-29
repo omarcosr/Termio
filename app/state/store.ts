@@ -219,32 +219,9 @@ export const dialogs = {
   folder: async (_title: string): Promise<string | undefined> => undefined,
   /** Moves the keyboard focus to a node by id (on Android a text field brings up the soft keyboard). */
   focus: (_id: string): void => {},
-  /** Resolves once native has drawn the queued update (these nodes laid out). */
-  settle: async (_ids: string[]): Promise<unknown> => undefined,
+  /** Takes the keyboard focus from node `id`, when it has it. */
+  blur: (_id: string): void => {},
 };
-
-/** Text fields letting go of the keyboard focus; see `releaseFocus`. */
-const releasing = new Set<string>();
-
-/** The id a text field renders with: `id`, or a stand-in during the frame that drops its focus. */
-export function fieldId(id: string): string {
-  return releasing.has(id) ? `${id}-released` : id;
-}
-
-/**
- * Takes the keyboard focus away from a text field. Tarve has no blur, and a click on a node that
- * is not focusable (a terminal, empty space) leaves the focus where it was; a field drawn under
- * another id for one frame comes back without it.
- */
-export function releaseFocus(id: string): void {
-  if (releasing.has(id)) return;
-  releasing.add(id);
-  render();
-  void dialogs.settle([fieldId(id)]).then(() => {
-    releasing.delete(id);
-    render();
-  });
-}
 
 let render: () => void = () => {};
 export function setRenderer(next: () => void): void {
@@ -316,7 +293,7 @@ export async function unlockWithFingerprint(): Promise<void> {
     if (sealed.error) { ui.error = sealed.error; }
     return render();
   }
-  unlockVault(new TextDecoder().decode(sealed.data));
+  await unlockVault(new TextDecoder().decode(sealed.data));
   if (ui.phase !== "ready") {
     // The password changed elsewhere (a synced vault): the sealed one is useless now.
     await secureStore.delete(UNLOCK_ALIAS).catch(() => undefined);
@@ -427,26 +404,26 @@ export function loadStatus(): void {
   ui.fingerprint = unlockSaved();
 }
 
-export function createVault(password: string, confirm: string): void {
+export async function createVault(password: string, confirm: string): Promise<void> {
   if (password !== confirm) {
     ui.error = t("The two passwords differ.");
     return render();
   }
-  if (attempt(() => core().call({ op: "vault.create", password })) !== undefined) {
+  if (await attemptAsync({ op: "vault.create", password }) !== undefined) {
     openedWith = password;
     enterVault();
   }
 }
 
-export function unlockVault(password: string): void {
-  if (attempt(() => core().call({ op: "vault.unlock", password })) !== undefined) {
+export async function unlockVault(password: string): Promise<void> {
+  if (await attemptAsync({ op: "vault.unlock", password }) !== undefined) {
     openedWith = password;
     enterVault();
   }
 }
 
-export function joinVault(password: string, r2: SyncForm): void {
-  const joined = attempt(() => core().call<{ pulled: number }>({ op: "vault.join", password, ...r2 }));
+export async function joinVault(password: string, r2: SyncForm): Promise<void> {
+  const joined = await attemptAsync<{ pulled: number }>({ op: "vault.join", password, ...r2 });
   if (joined) {
     openedWith = password;
     enterVault();
@@ -455,14 +432,14 @@ export function joinVault(password: string, r2: SyncForm): void {
 }
 
 /** A first vault that lives in an empty bucket from the start: created here, then synced up. */
-export function createSyncedVault(password: string, confirm: string, r2: SyncForm): void {
-  createVault(password, confirm);
+export async function createSyncedVault(password: string, confirm: string, r2: SyncForm): Promise<void> {
+  await createVault(password, confirm);
   if (ui.phase === "ready") void configureSync(r2);
 }
 
 /** The vault names in a bucket; undefined when the listing failed (reason in ui.error). */
-export function listVaults(r2: SyncForm): string[] | undefined {
-  return attempt(() => core().call<{ vaults: string[] }>({ op: "sync.vaults", ...r2 }))?.vaults;
+export async function listVaults(r2: SyncForm): Promise<string[] | undefined> {
+  return (await attemptAsync<{ vaults: string[] }>({ op: "sync.vaults", ...r2 }))?.vaults;
 }
 
 function enterVault(): void {

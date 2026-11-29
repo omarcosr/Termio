@@ -11,7 +11,7 @@ import {
   saveHost,
   ui,
   type HostData,
-  type VaultRecord, fieldId, importScanned, refresh, scanImport, type ImportHost, type ImportScan, type ImportSource } from "../state/store";
+  type VaultRecord, dialogs, importScanned, refresh, scanImport, type ImportHost, type ImportScan, type ImportSource } from "../state/store";
 import { AgentCard } from "./AgentCard";
 import { AuditCard, AuditChip } from "./Audit";
 import { Glyph } from "../ui/icons";
@@ -301,8 +301,9 @@ function Editor() {
   const jumpOptions = [{ value: "", label: t("Direct connection") }, ...ui.hosts.filter(host => host.id !== editing.id).map(host => ({ value: host.id, label: host.data.name }))];
   return (
     <Column style={compact()
-      // A phone has no room beside the list: the editor covers it.
-      ? { position: "absolute", left: 0, top: 0, right: 0, bottom: 0, background: color.panel }
+      // A phone has no room beside the list: the editor covers it, and takes the presses over it
+      // (a press on a label would otherwise focus the quick-connect field hidden behind).
+      ? { position: "absolute", left: 0, top: 0, right: 0, bottom: 0, background: color.panel, pointerEvents: "block" }
       : { width: 360, shrink: 1, minWidth: 300, background: color.panel, borderColor: color.line, borderWidth: { left: 1 } }}>
       <Row align="center" justify="between" style={{ height: 56, padding: { left: 20, right: 12 } }}>
         <Text size={15} weight={650} color={color.text}>{editing.id ? t("Edit host") : t("New host")}</Text>
@@ -444,7 +445,7 @@ function sections(visible: VaultRecord<HostData>[]): [string, VaultRecord<HostDa
 function HostFilter() {
   return (
     <Row flex={1} style={{ maxWidth: compact() ? undefined : 480, minWidth: 0, overflow: "hidden", position: "relative" }} align="center">
-      <TextField id={fieldId("host-search")} value={ui.search} placeholder={t("Filter")} onChange={value => { ui.search = value; }} style={{ flex: 1, minWidth: 0, padding: { left: 32, right: 10 } }} />
+      <TextField id="host-search" onEscape={() => dialogs.blur("host-search")} value={ui.search} placeholder={t("Filter")} onChange={value => { ui.search = value; }} style={{ flex: 1, minWidth: 0, padding: { left: 32, right: 10 } }} />
       <Row style={{ position: "absolute", left: 10, pointerEvents: "none" }}>
         <Glyph name="search" size={14} color={color.faint} />
       </Row>

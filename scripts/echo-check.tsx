@@ -16,7 +16,7 @@ const test = await createTestRenderer(() => <Window title="t" width={1000} heigh
 store.setRenderer(() => test.app.update());
 store.listen();
 store.loadStatus();
-store.createVault("termio-echo-test", "termio-echo-test");
+await store.createVault("termio-echo-test", "termio-echo-test");
 setInterval(() => { for (const prompt of [...store.ui.prompts]) store.answerHostKey(prompt.request, true); }, 100);
 const id = core().call<{ id: string }>({ op: "records.put", kind: "host", data: { name: "echo", user: target[1], password: target[2], address: target[3], port: Number(target[4]), agent: false } }).id;
 store.reload();
