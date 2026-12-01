@@ -1,6 +1,6 @@
-import { Column, Modal, Row, Text } from "@tarve/core";
+import { Column, Row, Text } from "@tarve/core";
 import { answerEdit, editPrompts } from "../state/store";
-import { Action, Hint, Label, dialogWidth, mono } from "../ui/kit";
+import { Action, Dialog, Hint, Label, dialogWidth, mono } from "../ui/kit";
 import { color } from "../ui/tokens";
 import { t } from "../i18n";
 
@@ -9,7 +9,7 @@ export function EditedFileDialog() {
   const open = editPrompts[0];
   const path = { ...mono, fontSize: 12.5, minWidth: 0 };
   return (
-    <Modal
+    <Dialog
       open={open !== undefined}
       onOpenChange={next => { if (!next && open) answerEdit(open, "ignore"); }}
       title={open ? t("{name} was changed", { name: open.name }) : ""}
@@ -37,6 +37,6 @@ export function EditedFileDialog() {
           <Hint>{t("Ignore asks again on the next save; Stop watching does not.")}</Hint>
         </Column>
       ) : null}
-    </Modal>
+    </Dialog>
   );
 }

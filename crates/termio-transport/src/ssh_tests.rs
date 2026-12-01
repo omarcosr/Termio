@@ -16,6 +16,8 @@ struct MemoryFs {
     open_dirs: usize,
     /// Listings of a `slow` folder started.
     slow_reads: usize,
+    /// A file whose next open fails, once.
+    fail_next_open: Option<String>,
 }
 
 /// Names the test server refuses to delete or change, as a file owned by someone else.
@@ -120,7 +122,11 @@ impl russh_sftp::server::Handler for SftpServer {
 
     async fn open(&mut self, id: u32, filename: String, flags: OpenFlags, _: FileAttributes) -> Result<SftpHandle, Self::Error> {
         let mut fs = self.files.lock().unwrap();
-        if flags.contains(OpenFlags::EXCLUDE) && (fs.files.contains_key(&filename) || fs.dirs.contains(&filename)) {
+        if fs.fail_next_open.as_deref() == Some(filename.as_str()) {
+            fs.fail_next_open = None;
+            return Err(StatusCode::Failure);
+        }
+        if flags.contains(OpenFlags::EXCLUDE) &&(fs.files.contains_key(&filename) || fs.dirs.contains(&filename)) {
             return Err(StatusCode::Failure);
         }
         if flags.contains(OpenFlags::CREATE) {
@@ -709,6 +715,176 @@ fn without_the_agent_the_session_falls_back_to_plain_ssh() {
     wait_for("the input typed while starting", || String::from_utf8_lossy(&sink.output.lock().unwrap()).contains("echo:typed early"));
 }
 
+fn put(fs: &mut MemoryFs, path: &str, contents: &str) {
+    fs.files.insert(path.into(), contents.as_bytes().to_vec());
+}
+
+/// The stats notices so far, parsed.
+fn stats(sink: &Collect) -> Vec<serde_json::Value> {
+    sink.notices.lock().unwrap().iter().filter(|(kind, _)| kind == "stats").map(|(_, detail)| serde_json::from_str(detail).unwrap()).collect()
+}
+
+fn net_dev(rx: u64, tx: u64) -> String {
+    format!("Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets\n    lo: 9{rx} 1 0 0 0 0 0 0 9{tx} 1 0 0 0 0 0 0\n  eth0: {rx} 1 0 0 0 0 0 0 {tx} 1 0 0 0 0 0 0\n")
+}
+
+fn diskstats(read: u64, written: u64) -> String {
+    format!("   8       0 sda 1 0 {read} 0 1 0 {written} 0 0 0 0\n   7       0 loop0 1 0 9{read} 0 1 0 9{written} 0 0 0 0\n")
+}
+
+/// A Linux server's /proc and /sys, as the monitor reads them.
+fn linux_files(files: &Mutex<MemoryFs>) {
+    {
+        let mut fs = files.lock().unwrap();
+        for dir in ["/sys/block","/sys/block/sda", "/sys/block/loop0", "/sys/devices/virtual/block", "/sys/devices/virtual/block/loop0", "/sys/devices/virtual/net", "/sys/devices/virtual/net/lo", "/sys/class/hwmon", "/sys/class/hwmon/hwmon0"] {
+            fs.dirs.insert(dir.into());
+        }
+        put(&mut fs, "/proc/stat", "cpu  100 0 100 800 0 0 0 0 0 0\ncpu0 100 0 100 800 0 0 0 0 0 0\n");
+        put(&mut fs, "/proc/meminfo", "MemTotal:       1000 kB\nMemAvailable:    400 kB\n");
+        put(&mut fs, "/proc/loadavg", "0.10 0.20 0.30 1/80 999\n");
+        put(&mut fs, "/proc/uptime", "100.00 50.00\n");
+        put(&mut fs, "/proc/net/dev", &net_dev(1000, 2000));
+        put(&mut fs, "/proc/diskstats", &diskstats(100, 200));
+        put(&mut fs, "/proc/mounts", "proc /proc proc rw 0 0\n");
+        put(&mut fs, "/proc/sys/kernel/hostname", "box\n");
+        put(&mut fs, "/proc/sys/kernel/osrelease", "6.8.0\n");
+        put(&mut fs, "/etc/os-release", "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n");
+        put(&mut fs, "/sys/class/hwmon/hwmon0/name", "coretemp\n");
+        put(&mut fs, "/sys/class/hwmon/hwmon0/temp1_input", "41000\n");
+        put(&mut fs, "/sys/class/hwmon/hwmon0/temp1_label", "Core 0\n");
+    }
+}
+
+/// A session monitored every second.
+fn monitored(port: u16) -> (SshShell, Arc<Collect>) {
+    let sink = Arc::new(Collect::default());
+    let mut monitored = target(port, "secret");
+    monitored.monitor = Monitor::new(true, 1.0);
+    (SshShell::connect(monitored, 80, 24, Arc::new(Answer { trust: true, asked: Mutex::new(Vec::new()) }), sink.clone()), sink)
+}
+
+fn unavailable(sink: &Collect) -> Vec<String> {
+    sink.notices.lock().unwrap().iter().filter(|(kind, _)| kind == "stats.unavailable").map(|(_, reason)| reason.clone()).collect()
+}
+
+#[test]
+fn server_stats_come_over_sftp_with_rates_between_samples() {
+    let (port, files) = runtime().block_on(serve_files(None));
+    linux_files(&files);
+    let (_shell, sink) = monitored(port);
+    wait_for("the first sample", || !stats(&sink).is_empty());
+    // The collector waits its interval after a sample before reading again.
+    {
+        let mut fs = files.lock().unwrap();
+        put(&mut fs, "/proc/stat", "cpu  150 0 150 900 0 0 0 0 0 0\ncpu0 150 0 150 900 0 0 0 0 0 0\n");
+        put(&mut fs, "/proc/loadavg", "0.10 0.20 0.30 2/81 1000\n");
+        put(&mut fs, "/proc/uptime", "102.00 51.00\n");
+        put(&mut fs, "/proc/net/dev", &net_dev(5000, 3000));
+        put(&mut fs, "/proc/diskstats", &diskstats(500, 600));
+    }
+    wait_for("the second sample", || stats(&sink).len() >= 2);
+    let samples = stats(&sink);
+    assert_eq!(samples[0], serde_json::json!({
+        "source": "sftp",
+        "os": "Ubuntu 24.04 LTS",
+        "hostname": "box",
+        "kernel": "6.8.0",
+        "uptime": 100,
+        "load": [0.1, 0.2, 0.3],
+        "cpu": { "cores": 1 },
+        "memory": { "total": 1_024_000, "used": 614_400, "available": 409_600 },
+        "processes": { "total": 80, "running": 1 },
+        "temperatures": [{ "name": "coretemp Core 0", "celsius": 41.0 }],
+    }), "the first sample has nothing to measure rates against");
+    let second = &samples[1];
+    assert_eq!(second["cpu"], serde_json::json!({ "cores": 1, "usage": 50.0, "user": 25.0, "system": 25.0, "iowait": 0.0, "steal": 0.0, "perCore": [50.0] }));
+    assert_eq!(second["network"], serde_json::json!({ "rx": 2000, "tx": 500, "interfaces": [{ "name": "eth0", "rx": 2000, "tx": 500 }] }), "over the server's 2 s of uptime, loopback left out");
+    assert_eq!(second["diskIo"], serde_json::json!({ "read": 102_400, "write": 102_400 }), "the physical disk only");
+    assert_eq!(second["processes"], serde_json::json!({ "total": 81, "running": 2 }));
+    assert!(!String::from_utf8_lossy(&sink.output.lock().unwrap()).contains("echo:"), "nothing was typed into the shell");
+}
+
+#[test]
+fn a_monitor_whose_reads_fail_starts_again_on_a_new_channel() {
+    let (port, echo) = runtime().block_on(serve_echo(None));
+    linux_files(&echo.files);
+    let (_shell, sink) = monitored(port);
+    wait_for("the first sample", || !stats(&sink).is_empty());
+    echo.files.lock().unwrap().fail_next_open = Some("/proc/stat".into());
+    wait_for("a sample after the failed read", || stats(&sink).len() >= 2);
+    assert!(unavailable(&sink).is_empty(), "the restart worked");
+    wait_for("the failed channel to close", || echo.open.lock().unwrap().len() == 2);
+}
+
+#[test]
+fn a_monitor_that_cannot_restart_says_so_once_and_keeps_trying() {
+    let (port, echo) = runtime().block_on(serve_echo(None));
+    linux_files(&echo.files);
+    let (_shell, sink) = monitored(port);
+    wait_for("the first sample", || !stats(&sink).is_empty());
+    let stat = echo.files.lock().unwrap().files.remove("/proc/stat").unwrap();
+    wait_for("the reason", || !unavailable(&sink).is_empty());
+    assert_eq!(unavailable(&sink), ["/proc/stat cannot be read; restarting: SFTP: /proc/stat cannot be read; shell: the server refused to run a command"], "the last sample is not left looking live");
+    wait_for("another try", || echo.execs.lock().unwrap().len() >= 2);
+    assert_eq!(unavailable(&sink).len(), 1, "said once, however many tries");
+    echo.files.lock().unwrap().files.insert("/proc/stat".into(), stat);
+    wait_for("samples again", || stats(&sink).len() >= 2);
+    assert_eq!(unavailable(&sink).len(), 1);
+}
+
+/// A link that stalls for longer than a start may take, here while the restart's channel opens:
+/// stats are said to be unavailable meanwhile, and come back once the link answers.
+#[test]
+fn after_a_stall_the_monitor_comes_back() {
+    let (port, echo) = runtime().block_on(serve_echo(None));
+    linux_files(&echo.files);
+    let (_shell, sink) = monitored(port);
+    wait_for("the first sample", || !stats(&sink).is_empty());
+    *echo.stall.lock().unwrap() = Duration::from_secs(12);
+    echo.files.lock().unwrap().fail_next_open = Some("/proc/stat".into());
+    wait_up_to("samples after the stall", Duration::from_secs(20), || stats(&sink).len() >= 2);
+    assert_eq!(unavailable(&sink), ["/proc/stat cannot be read; restarting: no answer within 10 s"]);
+}
+
+/// A dropped link fails the monitor's reads: it must neither start again nor say stats are
+/// unavailable, which would replace the last sample while the session reconnects.
+#[test]
+fn when_the_connection_closes_the_monitor_just_ends() {
+    let (port, files) = runtime().block_on(serve_files(None));
+    linux_files(&files);
+    let verifier: Arc<dyn Verifier> = Arc::new(Answer { trust: true, asked: Mutex::new(Vec::new()) });
+    let (handle, _hops) = runtime().block_on(connect(&target(port, "secret"), verifier, &Quiet)).unwrap();
+    let handle = Arc::new(handle);
+    let sink = Arc::new(Collect::default());
+    let collector = {
+        let _runtime = runtime().enter();
+        crate::monitor::spawn(handle.clone(), Duration::from_secs(1), sink.clone())
+    };
+    wait_for("the first sample", || !stats(&sink).is_empty());
+    runtime().block_on(async {
+        let channel = handle.channel_open_session().await.unwrap();
+        channel.data(&b"drop\r"[..]).await.unwrap();
+    });
+    let ended = runtime().block_on(async { tokio::time::timeout(Duration::from_secs(5), collector).await });
+    assert!(matches!(ended, Ok(Ok(()))), "the monitor ends by itself: {ended:?}");
+    assert!(handle.is_closed());
+    assert!(unavailable(&sink).is_empty(), "{:?}", unavailable(&sink));
+}
+
+#[test]
+fn without_sftp_or_a_shell_the_monitor_says_why_once_and_types_nothing() {
+    let (port, echo) = runtime().block_on(serve_echo(Some(0)));
+    let (_shell, sink) = monitored(port);
+    wait_for("the reason", || !unavailable(&sink).is_empty());
+    assert_eq!(unavailable(&sink), ["SFTP: the server has no SFTP; shell: the server refused to run a command"]);
+    assert!(stats(&sink).is_empty());
+    let execs: Vec<(String, Vec<u8>)> = echo.execs.lock().unwrap().values().cloned().collect();
+    assert_eq!(execs.len(), 1);
+    assert!(execs[0].0.contains("/proc/stat"), "the script is the command, which a server that is not a shell refuses: {}", execs[0].0);
+    assert!(execs[0].1.is_empty(), "nothing is sent as input to it");
+    wait_for("the refused channels to close", || echo.open.lock().unwrap().len() == 1);
+}
+
 /// Signs in with the running ssh-agent against a real server, only when one is configured:
 /// `TERMIO_AGENT_TARGET=user@host:port` with `SSH_AUTH_SOCK` (or OpenSSH's pipe on Windows).
 #[test]
@@ -719,7 +895,7 @@ fn the_ssh_agent_signs_in_against_a_real_server() {
     };
     let (user, rest) = destination.split_once('@').expect("user@host:port");
     let (host, port) = rest.rsplit_once(':').expect("host:port");
-    let target = Target { host: host.into(), port: port.parse().unwrap(), user: user.into(), auth: vec![Auth::Agent], jump: None, forwards: Vec::new() };
+    let target = Target { host: host.into(), port: port.parse().unwrap(), user: user.into(), auth: vec![Auth::Agent], jump: None, forwards: Vec::new(), monitor: Monitor { enabled: false, ..Monitor::default() } };
     struct Trust;
     impl Verifier for Trust {
         fn verify(&self, _key: HostKey, answer: oneshot::Sender<bool>) {

@@ -1,4 +1,4 @@
-import { Column, CommandPalette, Modal, Pressable, Row, Scroll, Text, TitleBar, Tooltip, type CommandItem, clipboard, viewport, Flyout } from "@tarve/core";
+import { Column, CommandPalette, Pressable, Row, Scroll, Text, TitleBar, type CommandItem, clipboard, viewport, Flyout } from "@tarve/core";
 import {
   activate,
   closePane,
@@ -33,7 +33,7 @@ import {
   dismissFault, refresh, saveAppearance } from "../state/store";
 import type { DragEndEvent } from "@tarve/core";
 import { Glyph, type IconId } from "../ui/icons";
-import { ANDROID, touch, Action, compact, dialogWidth, IconAction, mono, TextField, Hint, Label } from "../ui/kit";
+import { ANDROID, touch, Action, compact, Dialog, dialogWidth, IconAction, InfoTip, mono, TextField, Hint, Label } from "../ui/kit";
 import { byUse, noteCommand } from "../state/commands";
 import { shortcutText, type ShortcutAction } from "../state/shortcuts";
 import { color, font, radius, labels } from "../ui/tokens";
@@ -49,6 +49,8 @@ import { Unlock } from "./Unlock";
 import { Settings } from "./Settings";
 import { Audit, AuditButton } from "./Audit";
 import { Forwards } from "./Forwards";
+import { ResourceBar, ServerStatsDetail, StatsUnavailable } from "./ResourceBar";
+import { monitor } from "../state/monitor";
 import { compareNames, t } from "../i18n";
 
 /** The keys of an action as `shortcut()` in main.tsx reads them here, from the configured bindings; none where they cannot fire. */
@@ -388,7 +390,7 @@ function TabSwitcher() {
     return tab.kind === "files" ? `${address} · ${tab.files?.path ?? ""}` : `${address}${tab.panes.length > 1 ? ` · ${tab.panes.length} panes` : ""}`;
   };
   return (
-    <Modal open={switcherOpen} onOpenChange={open => { if (!open) close(); }} title={t("Open tabs · {count}", { count: ui.tabs.length })} width={dialogWidth(420)} style={{ padding: 16, gap: 12 }}>
+    <Dialog open={switcherOpen} onOpenChange={open => { if (!open) close(); }} title={t("Open tabs · {count}", { count: ui.tabs.length })} width={dialogWidth(420)} style={{ padding: 16, gap: 12 }}>
       <Scroll style={{ maxHeight: 420 }}>
         <Column gap={2}>
           {row("home", ui.active === "home", <Glyph name="server" size={16} color={ui.active === "home" ? color.accent : color.muted} />, "Vault", t("Hosts, keys, snippets"), () => go("home"))}
@@ -404,7 +406,7 @@ function TabSwitcher() {
         </Column>
       </Scroll>
       <Action icon="plus" label={t("New local terminal")} onClick={() => { switcherOpen = false; openLocal(); }} />
-    </Modal>
+    </Dialog>
   );
 }
 
@@ -637,6 +639,8 @@ function StatusBar({ info, panes }: { info: SessionInfo; panes: number }) {
   const where = host ? `${host.data.user || "root"}@${host.data.address}${host.data.port && host.data.port !== 22 ? `:${host.data.port}` : ""}` : t("local shell");
   return (
     <Row gap={narrow ? 8 : 14} align="center" style={{ height: narrow ? 34 : 28, padding: { left: 4, right: 6 }, background: color.panel, borderColor: color.line, borderWidth: { top: 1 } }}>
+      {/* Equal flexible sides keep the server's resources centred on the bar. */}
+      <Row flex={1} gap={narrow ? 8 : 14} align="center" style={{ minWidth: 0 }}>
       <Pressable
         focusable={false}
         draggable
@@ -666,7 +670,7 @@ function StatusBar({ info, panes }: { info: SessionInfo; panes: number }) {
         </Row>
       ) : null}
       {narrow ? null : info.forwards.map(forward => (
-        <Tooltip
+        <InfoTip
           key={forward.label}
           id={`tip:forward-${info.session}-${forward.label}`}
           side="top"
@@ -679,7 +683,10 @@ function StatusBar({ info, panes }: { info: SessionInfo; panes: number }) {
           content={forward.ok ? t("Port forward {label} is active", { label: forward.label }) : t("Port forward {label} failed: {error}", { label: forward.label, error: forward.message ?? "" })}
         />
       ))}
-      <Row flex={1} style={{ minWidth: 0 }} />
+      <StatsUnavailable info={info} />
+      </Row>
+      {resourcePlace() === "status" ? <ResourceBar info={info} place="status" /> : null}
+      <Row flex={1} gap={narrow ? 8 : 14} align="center" justify="end">
       {info.size && !narrow ? <Text size={11.5} color={color.faint} style={mono}>{info.size}</Text> : null}
       {narrow ? null : <IconAction id={`pane-${info.session}-split-right`} icon="columns" size={24} label={t("Split right")} onClick={() => split("row")} />}
       {narrow ? null : <IconAction id={`pane-${info.session}-split-down`} icon="rows" size={24} label={t("Split down")} onClick={() => split("column")} />}
@@ -687,8 +694,15 @@ function StatusBar({ info, panes }: { info: SessionInfo; panes: number }) {
       {info.host ? <AuditButton hostId={info.host} /> : null}
       {info.host ? <IconAction id={`pane-${info.session}-files`} icon="folder" size={24} label={t("Open files")} onClick={() => openFiles(info.host!)} /> : null}
       {panes > 1 ? <IconAction id={`pane-${info.session}-close`} icon="x" size={24} label={t("Close pane")} onClick={() => closePane(info.session)} /> : null}
+      </Row>
     </Row>
   );
+}
+
+/** Where the server's resources go; a phone's status bar has no room for them, so they take a bar under the terminal. */
+function resourcePlace(): "status" | "top" | "bottom" {
+  const position = monitor.settings.position;
+  return position === "status" && compact() ? "bottom" : position;
 }
 
 /** Plain-SSH sessions offer the agent; once asked, the chip shows each step and the outcome. */
@@ -737,10 +751,11 @@ function TerminalTab({ tab, visible }: { tab: Tab; visible: boolean }) {
               {/* The window has a 1 px frame, so a surface at its edge starts at 1.25 device px at
                   125% scale and the compositor resamples every glyph across two pixels (blurry
                   text). 3 px more puts it 4 px in: whole device pixels at 100/125/150/175/200%. The
-                  title bar is 43 + 1 for the same reason. */}
+                  title bar is 43 + 1 and a resource bar on top 23 + 1 for the same reason. */}
               {/* Not focusable: the keys belong to the terminal, and a focused Pressable would take
                   Enter and Space as clicks (and show its ring for them). Splits mark the focused
                   pane with the border above instead. */}
+              {resourcePlace() === "top" ? <ResourceBar info={info} place="top" /> : null}
               <Pressable flex={1} focusable={false} onClick={() => { focusPane(session); if (touch() && tapOpensKeyboard(session)) openKeyboard(session); }} onPinch={pinchFont} style={{ position: "relative", cursor: "default", padding: { left: index === 0 ? 3 : 0 }, background: color.terminal, radius: 0 }}>
                 <TerminalPane session={session} />
                 <SessionOverlay info={info} />
@@ -748,6 +763,7 @@ function TerminalTab({ tab, visible }: { tab: Tab; visible: boolean }) {
                 {ui.termSearch?.session === session ? <TermSearch /> : null}
                 {ui.drag && visible && !carried.includes(session) ? <DropZones session={session} /> : null}
               </Pressable>
+              {resourcePlace() === "bottom" ? <ResourceBar info={info} place="bottom" /> : null}
               <StatusBar info={info} panes={tab.panes.length} />
               {/* A phone has no keyboard until a text field asks for one: this row holds it. */}
               {touch() && tab.focus === session ? <SoftKeyboard session={session} /> : null}
@@ -885,7 +901,7 @@ export function Root() {
 function FaultDialog() {
   const fault = ui.fault;
   return (
-    <Modal
+    <Dialog
       open={fault !== undefined}
       onOpenChange={open => { if (!open) dismissFault(); }}
       title={t("Something went wrong")}
@@ -909,7 +925,7 @@ function FaultDialog() {
           <Text size={11} color={color.faint} style={{ ...mono, whiteSpace: "pre-wrap" }}>{fault?.detail ?? ""}</Text>
         </Scroll>
       </Column>
-    </Modal>
+    </Dialog>
   );
 }
 
@@ -933,6 +949,7 @@ function Shell() {
       {narrow && !tab ? <BottomNav /> : null}
       <Settings />
       <Audit />
+      <ServerStatsDetail />
       <TabSwitcher />
       <HostKeyPrompt />
       <Palette />

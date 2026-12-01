@@ -1,7 +1,7 @@
-import { Column, Modal, Row, Text } from "@tarve/core";
+import { Column, Row, Text } from "@tarve/core";
 import { answerHostKey, ui, type HostKeyPrompt as Prompt } from "../state/store";
 import { Glyph } from "../ui/icons";
-import { Action, dialogWidth, mono } from "../ui/kit";
+import { Action, Dialog, dialogWidth, mono } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
 import { t } from "../i18n";
 
@@ -17,7 +17,7 @@ export function HostKeyPrompt() {
   const changed = prompt.previous !== null;
   const address = prompt.port === 22 ? prompt.host : `${prompt.host}:${prompt.port}`;
   return (
-    <Modal
+    <Dialog
       open
       width={dialogWidth(460)}
       title={changed ? t("This server's key changed") : t("New server")}
@@ -49,6 +49,6 @@ export function HostKeyPrompt() {
           {changed ? <Text size={12} color={color.faint} style={mono}>{breakable(t("was {previous}", { previous: prompt.previous }))}</Text> : null}
         </Column>
       </Column>
-    </Modal>
+    </Dialog>
   );
 }

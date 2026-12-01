@@ -9,6 +9,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use termio_transport::agent::AgentShell;
+use termio_transport::monitor::Monitor;
 use termio_transport::ssh::{Auth, HostKey, Sftp, SshShell, Target, Verifier, exec_until, runtime};
 use termio_transport::{Sink, Transport};
 use tokio::sync::oneshot;
@@ -213,7 +214,7 @@ fn main() {
     let (user, rest) = destination.split_once('@').expect("user@host");
     let (host, port) = rest.rsplit_once(':').map_or((rest, 22), |(host, port)| (host, port.parse().expect("port")));
     let password = std::env::var("TERMIO_BENCH_PASSWORD").expect("TERMIO_BENCH_PASSWORD");
-    let target = Target { host: host.into(), port, user: user.into(), auth: vec![Auth::Password(Zeroizing::new(password))], jump: None, forwards: Vec::new() };
+    let target = Target { host: host.into(), port, user: user.into(), auth: vec![Auth::Password(Zeroizing::new(password))], jump: None, forwards: Vec::new(), monitor: Monitor { enabled: false, ..Monitor::default() } };
 
     let ping = Instant::now();
     let rtt = runtime().block_on(exec_until(&target, Arc::new(Trust), "echo PONG", "PONG")).map(|_| ping.elapsed());

@@ -1,4 +1,4 @@
-import { Column, Input, Pressable, Row, Text, Tooltip, viewport, type InputType, type Style } from "@tarve/core";
+import { Column, Input, Modal, Pressable, Row, Text, Tooltip, viewport, type InputType, type Style, type VNode } from "@tarve/core";
 import { Glyph, type IconId } from "./icons";
 import { color, font, radius } from "./tokens";
 import { locale, t } from "../i18n";
@@ -155,6 +155,26 @@ export function IconAction(props: { icon: IconId; label: string; onClick: () => 
   );
   if (touch()) return button;
   return <Tooltip id={`tip:${props.id ?? props.label}`} side="bottom" trigger={button} content={props.label} style={{ shrink: 0 }} />;
+}
+
+/**
+ * A dialog. tarve nests the panel inside its clickable overlay, so everything in it would inherit
+ * the hand cursor; `auto` stops that while fields keep the text cursor and buttons the hand.
+ */
+export function Dialog(props: Parameters<typeof Modal>[0]) {
+  return <Modal {...props} style={{ ...props.style, cursor: "auto" }} />;
+}
+
+/** A tooltip over something that only informs: tarve wraps such a trigger in a Pressable, which shows the hand cursor. */
+export function InfoTip(props: { id: string; trigger: VNode; content: string; side?: Parameters<typeof Tooltip>[0]["side"] }) {
+  return (
+    <Tooltip
+      id={props.id}
+      side={props.side ?? "top"}
+      content={props.content}
+      trigger={<Pressable focusable={false} control={{ role: "button", label: props.content }} style={{ cursor: "default", background: "#00000000" }}>{props.trigger}</Pressable>}
+    />
+  );
 }
 
 /** A two-option or few-option switch, for choices that fit on one line. */

@@ -1,13 +1,15 @@
-import { Column, Modal, Pressable, Row, Scroll, Select, Text, viewport } from "@tarve/core";
+import { Column, Pressable, Row, Scroll, Select, Text, viewport } from "@tarve/core";
 import { applyUpdate, canSelfUpdate, checkUpdates, openPage, releasePage, updates, updatesConfigured, version } from "../state/updates";
 import { AUDIT_CATEGORIES, auditCategoryOn, concurrentTransfers, defaultDownloadFolder, dialogs, cancelFontInstall, chosenFont, installFont, saveAppearance, saveAuditSettings, saveTransferSettings, setFingerprint, refresh, ui, type Appearance, type FontEntry } from "../state/store";
 import { Glyph, type IconId } from "../ui/icons";
-import { Action, ANDROID, compact, dialogWidth, IconAction, mono, relativeTime, Segments, TextField, touch, WINDOWS } from "../ui/kit";
+import { Action, ANDROID, compact, Dialog, dialogWidth, IconAction, mono, relativeTime, Segments, TextField, touch, WINDOWS } from "../ui/kit";
 import { clashLabel, comboText, conflicts, resetShortcut, resetShortcuts, setTerminalShift, SHORTCUTS, shortcuts, startRecording, stopRecording, worksInTabs, type ShortcutAction } from "../state/shortcuts";
 import { color, radius } from "../ui/tokens";
 import { t, type LanguageChoice } from "../i18n";
 import { CONFLICT_LABELS } from "./Files";
 import { addNameFilter, nameFilters, removeNameFilter, toggleNameFilter } from "../state/filters";
+import { METRICS, monitor, moveMetric, saveMonitorSettings, toggleMetric, type Amount, type MetricId } from "../state/monitor";
+import { METRIC_NAMES } from "./ResourceBar";
 
 /**
  * The catalog and the installed families, by name. A missing one would fall back to another font,
@@ -69,7 +71,7 @@ const SHELLS = () => [
   { value: "wsl.exe", label: "WSL" },
 ];
 
-type Page = "appearance" | "terminal" | "transfers" | "filters" | "shortcuts" | "security" | "about";
+type Page = "appearance" | "terminal" | "monitor" | "transfers" | "filters" | "shortcuts" | "security" | "about";
 let page: Page = "appearance";
 
 /** Opens Settings on a page (the UI check uses it). */
@@ -100,6 +102,7 @@ export function settingsOpenChange(open: boolean): void {
 const PAGES = (): { value: Page; label: string; icon: IconId }[] => [
   { value: "appearance", label: t("Appearance"), icon: "settings" },
   { value: "terminal", label: t("Terminal"), icon: "terminal" },
+  { value: "monitor", label: t("Monitor"), icon: "activity" },
   // Android saves through the system and has no editors to hand a file to.
   ...(ANDROID ? [] : [{ value: "transfers" as const, label: t("Transfers"), icon: "folder" as const }]),
   { value: "filters", label: t("Name filters"), icon: "funnel" },
@@ -296,6 +299,96 @@ function TransferSettingsPage() {
   );
 }
 
+const INTERVALS = [1, 2, 3, 5, 10, 15, 30, 60];
+
+const METRIC_HINTS = (): Record<MetricId, string> => ({
+  cpu: t("Share of the processor in use, across every core."),
+  memory: t("Memory in use out of the total."),
+  swap: t("Swap space in use out of the total."),
+  load: t("Average number of tasks running or waiting for the processor."),
+  disk: t("Space used on one mounted disk."),
+  diskIo: t("Bytes read from and written to the disks each second."),
+  network: t("Bytes received and sent each second."),
+  processes: t("How many tasks the server runs (on Linux, processes and threads)."),
+  temperature: t("A temperature sensor of the server."),
+  uptime: t("Time since the server started."),
+  host: t("The server's own name."),
+});
+
+function AmountSegments({ value, onChange }: { value: Amount; onChange: (value: Amount) => void }) {
+  return <Segments value={value} options={[{ value: "percent", label: "%" }, { value: "absolute", label: t("Size") }] as const} onChange={onChange} />;
+}
+
+/** The control for a metric's own display options, when it has any. */
+function MetricOptions({ metric }: { metric: MetricId }) {
+  const options = monitor.settings.options;
+  switch (metric) {
+    case "memory":
+    case "swap":
+      return <AmountSegments value={options[metric]} onChange={value => { void saveMonitorSettings({ options: metric === "memory" ? { memory: value } : { swap: value } }); }} />;
+    case "disk":
+      return (
+        <Row gap={8} align="center">
+          <TextField id="monitor-disk-mount" value={options.diskMount} placeholder="/" onChange={diskMount => { void saveMonitorSettings({ options: { diskMount } }, true); }} style={{ width: 110, ...mono, fontSize: 12.5 }} />
+          <AmountSegments value={options.disk} onChange={disk => { void saveMonitorSettings({ options: { disk } }); }} />
+        </Row>
+      );
+    case "network":
+      return <TextField id="monitor-interface" value={options.networkInterface} placeholder={t("All interfaces")} onChange={networkInterface => { void saveMonitorSettings({ options: { networkInterface } }, true); }} style={{ width: 140, ...mono, fontSize: 12.5 }} />;
+    case "temperature":
+      return <TextField id="monitor-sensor" value={options.temperatureSensor} placeholder={t("Hottest")} onChange={temperatureSensor => { void saveMonitorSettings({ options: { temperatureSensor } }, true); }} style={{ width: 140, ...mono, fontSize: 12.5 }} />;
+    case "load":
+      return <Segments value={options.load} options={[{ value: "1", label: t("1 min") }, { value: "all", label: t("1, 5, 15 min") }] as const} onChange={load => { void saveMonitorSettings({ options: { load } }); }} />;
+    default:
+      return null;
+  }
+}
+
+/** The resource bar of SSH terminals: whether it shows, how often the server is sampled, where, and which metrics in which order. */
+function MonitorPage() {
+  const settings = monitor.settings;
+  const names = METRIC_NAMES();
+  const hints = METRIC_HINTS();
+  const shown = settings.metrics;
+  const ordered = [...shown, ...METRICS.filter(metric => !shown.includes(metric))];
+  return (
+    <Column>
+      <Setting label={t("Show server resources")} hint={t("Shows the CPU, memory, disks and network of the server on SSH terminals; click them for every detail. Turning it on or off applies to new connections.")}>
+        <Toggle value={settings.enabled} onChange={enabled => { void saveMonitorSettings({ enabled }); }} />
+      </Setting>
+      {settings.enabled ? (
+        <Column>
+          <Setting label={t("Update every")} hint={t("Seconds between samples. Changes apply to new connections.")} stacked>
+            <Segments value={String(settings.interval)} options={INTERVALS.map(value => ({ value: String(value), label: `${value}s` }))} onChange={value => { void saveMonitorSettings({ interval: Number(value) }); }} />
+          </Setting>
+          <Setting label={t("Position")} hint={t("Centred in the status bar, or a bar of its own over or under the terminal.")} stacked>
+            <Segments value={settings.position} options={[{ value: "status", label: t("Status bar") }, { value: "top", label: t("Top") }, { value: "bottom", label: t("Bottom") }] as const} onChange={position => { void saveMonitorSettings({ position }); }} />
+          </Setting>
+          <Text size={11.5} weight={650} color={color.faint} style={{ padding: { top: 22, bottom: 2 } }}>{t("METRICS · IN THE ORDER THE BAR SHOWS THEM")}</Text>
+          {ordered.map(metric => {
+            const at = shown.indexOf(metric);
+            const on = at >= 0;
+            return (
+              <Setting key={metric} label={names[metric]} hint={hints[metric]}>
+                <Row gap={8} align="center">
+                  {on ? <MetricOptions metric={metric} /> : null}
+                  <Toggle value={on} onChange={value => { void toggleMetric(metric, value); }} />
+                  {on ? (
+                    <Row gap={2} align="center">
+                      {at > 0 ? <IconAction icon="up" id={`monitor-up-${metric}`} label={t("Move {name} earlier", { name: names[metric] })} onClick={() => { void moveMetric(metric, -1); }} /> : <Row style={{ width: 30, shrink: 0 }} />}
+                      {at < shown.length - 1 ? <IconAction icon="down" id={`monitor-down-${metric}`} label={t("Move {name} later", { name: names[metric] })} onClick={() => { void moveMetric(metric, 1); }} /> : <Row style={{ width: 30, shrink: 0 }} />}
+                    </Row>
+                  ) : <Row style={{ width: 62, shrink: 0 }} />}
+                </Row>
+              </Setting>
+            );
+          })}
+        </Column>
+      ) : null}
+    </Column>
+  );
+}
+
 /** The filter being typed on the Name filters page. */
 let newFilter = "";
 
@@ -424,7 +517,7 @@ export function Settings() {
     stopRecording();
   }
   return (
-    <Modal open={ui.settingsOpen} onOpenChange={settingsOpenChange} width={width} closeOnOverlay closeOnEscape showClose={false} style={{ maxWidth: "100%", padding: 0, background: color.panel, borderColor: color.lineStrong, borderWidth: 1, radius: 14 }}>
+    <Dialog open={ui.settingsOpen} onOpenChange={settingsOpenChange} width={width} closeOnOverlay closeOnEscape showClose={false} style={{ maxWidth: "100%", padding: 0, background: color.panel, borderColor: color.lineStrong, borderWidth: 1, radius: 14 }}>
       <Row align="stretch" style={{ width, height, radius: 14, overflow: "hidden" }}>
         {narrow ? null : <SettingsNav height={height} />}
         <Column flex={1} style={{ minWidth: 0, height }}>
@@ -474,6 +567,8 @@ export function Settings() {
                 <ShortcutsPage />
                 ) : page === "transfers" ? (
                 <TransferSettingsPage />
+                ) : page === "monitor" ? (
+                <MonitorPage />
                 ) : (
                   <Column>
                   <Setting label={t("Cursor")}>
@@ -500,6 +595,6 @@ export function Settings() {
           </Scroll>
         </Column>
       </Row>
-    </Modal>
+    </Dialog>
   );
 }

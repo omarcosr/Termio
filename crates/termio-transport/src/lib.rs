@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod keys;
 pub mod local;
+pub mod monitor;
 pub mod ssh;
 
 use std::io;
@@ -16,7 +17,7 @@ pub trait Sink: Send + Sync + 'static {
     /// Progress of a connection: `connecting`, `authenticating`, `connected`, `reconnecting`.
     fn status(&self, _status: &str) {}
     /// Something worth showing about the link: `latency` (ms), `reconnect`, `forward.up`,
-    /// `forward.error`.
+    /// `forward.error`, `stats` (a JSON sample of the server's resources), `stats.unavailable`.
     fn notice(&self, _kind: &str, _detail: &str) {}
 }
 

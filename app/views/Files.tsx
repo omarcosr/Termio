@@ -1,7 +1,7 @@
-import { Column, Modal, Pressable, Row, Scroll, Text, clipboard, viewport, type Style } from "@tarve/core";
+import { Column, Pressable, Row, Scroll, Text, clipboard, viewport, type Style } from "@tarve/core";
 import { answerConflict, browse, cancelAll, cancelTransfer, chmodEntries, clearTransfers, CONFLICT_ACTIONS, dialogs, editRemote, refresh, toast, joinPath, makeDirectory, makeFile, moveEntries, openLocalFile, parentPath, pauseTransfers, removeEntries, resumeHeld, renameEntry, retryFailed, retryTransfer, revealLocal, saveDownloads, ui, uploadEdited, uploadFiles, type ChmodScope, type ConflictAction, type FileFacts, type FilesInfo, type RemoteEntry, type Transfer } from "../state/store";
 import { Glyph, type IconId } from "../ui/icons";
-import { compact, dialogWidth, touch, Action, ANDROID, Hint, IconAction, Label, TextField, mono } from "../ui/kit";
+import { compact, Dialog, dialogWidth, touch, Action, ANDROID, Hint, IconAction, Label, TextField, mono } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
 import { compareNames, locale, plural, t } from "../i18n";
 import { hiddenByFilters, nameHider } from "../state/filters";
@@ -1035,7 +1035,7 @@ function PromptDialog() {
   };
   const problem = open ? promptProblem(open) : undefined;
   return (
-    <Modal
+    <Dialog
       open={open !== undefined}
       onOpenChange={next => { if (!next) { prompt = undefined; refresh(); } }}
       title={open ? titles[open.kind]() : ""}
@@ -1068,7 +1068,7 @@ function PromptDialog() {
           {open.kind === "file" ? <Hint>{t("An empty file in {path}.", { path: open.files.path })}</Hint> : null}
         </Column>
       ) : null}
-    </Modal>
+    </Dialog>
   );
 }
 
@@ -1096,7 +1096,7 @@ function DeleteDialog() {
   const open = deleting;
   const count = open?.entries.length ?? 0;
   return (
-    <Modal
+    <Dialog
       open={open !== undefined}
       onOpenChange={next => { if (!next && !open?.busy) { deleting = undefined; refresh(); } }}
       title={count === 1 ? t("Delete {name}?", { name: open!.entries[0]!.name }) : t("Delete {count} items?", { count })}
@@ -1125,7 +1125,7 @@ function DeleteDialog() {
           <Hint>{t("This cannot be undone.")}</Hint>
         </Column>
       ) : null}
-    </Modal>
+    </Dialog>
   );
 }
 
@@ -1196,7 +1196,7 @@ function PermissionsDialog() {
   const folders = open?.entries.some(isRealFolder) ?? false;
   const first = open?.entries[0];
   return (
-    <Modal
+    <Dialog
       open={open !== undefined}
       onOpenChange={next => { if (!next) { permissions = undefined; refresh(); } }}
       title={open ? (open.entries.length === 1 ? t("Permissions of {name}", { name: first!.name }) : t("Permissions of {count} items", { count: open.entries.length })) : ""}
@@ -1263,7 +1263,7 @@ function PermissionsDialog() {
           {first!.mode ? null : <Hint>{t("The server did not report the current permissions; these are the usual ones.")}</Hint>}
         </Column>
       ) : null}
-    </Modal>
+    </Dialog>
   );
 }
 
@@ -1337,7 +1337,7 @@ function UploadConflictDialog() {
   const ok = () => { if (open) answerConflict({ action: open.action, rename: open.rename, always: open.always, queueOnly: open.queueOnly }); };
   const renameValid = !open || open.action !== "rename" || (open.rename.trim() !== "" && !/[\\/]/.test(open.rename));
   return (
-    <Modal
+    <Dialog
       open={open !== undefined}
       onOpenChange={next => { if (!next) answerConflict(undefined); }}
       title={t("The file already exists")}
@@ -1382,7 +1382,7 @@ function UploadConflictDialog() {
           </Column>
         </Row>
       ) : null}
-    </Modal>
+    </Dialog>
   );
 }
 

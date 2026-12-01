@@ -1,9 +1,9 @@
-import { Column, Modal, Pressable, Row, Scroll, Text, toRaw } from "@tarve/core";
+import { Column, Pressable, Row, Scroll, Text, toRaw } from "@tarve/core";
 import { addBookmark, hostBookmarks, removeBookmark } from "../state/folders";
 import { navigateRemote } from "../state/local";
 import { refresh, ui, type FilesInfo } from "../state/store";
 import { Glyph } from "../ui/icons";
-import { Action, dialogWidth, Hint, IconAction, mono } from "../ui/kit";
+import { Action, Dialog, dialogWidth, Hint, IconAction, mono } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
 import { t } from "../i18n";
 
@@ -67,7 +67,7 @@ function BookmarksDialog({ files }: { files: FilesInfo }) {
   const bookmarks = hostBookmarks(files.host);
   const marked = bookmarks.includes(files.path);
   return (
-    <Modal
+    <Dialog
       open={shown() !== undefined && toRaw(open) === toRaw(files)}
       onOpenChange={next => { if (!next) close(); }}
       title={t("Bookmarks")}
@@ -89,7 +89,7 @@ function BookmarksDialog({ files }: { files: FilesInfo }) {
         ) : <Hint>{t("No bookmarks on this host yet. Bookmark a folder to come back to it in one click; bookmarks sync with the host.")}</Hint>}
         <Hint>{t("This folder: {path}", { path: files.path })}</Hint>
       </Column>
-    </Modal>
+    </Dialog>
   );
 }
 

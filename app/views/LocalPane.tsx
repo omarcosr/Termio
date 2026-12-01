@@ -1,11 +1,11 @@
-import { Column, Modal, Pressable, Row, Scroll, Text, type Style } from "@tarve/core";
+import { Column, Pressable, Row, Scroll, Text, type Style } from "@tarve/core";
 import { homedir } from "node:os";
 import { openLocalFile, refresh, revealLocal, ui, uploadFiles, type FilesInfo, type RemoteEntry } from "../state/store";
 import { folderHistory, forgetFolder, frequentFolders } from "../state/folderHistory";
 import { HistoryList, nextPick, pressedInside } from "./FolderHistory";
 import { differences, dismissSyncBlock, downloadInto, joinLocal, localDrag, localParent, localState, moveAlone, navigateLocal, noteArrivals, relistLocal, resolveLocal, syncBlock, toggleCompare, toggleLocalHidden, toggleSync, WINDOWS_PATHS, type Difference, type LocalState, type SortKey } from "../state/local";
 import { Glyph } from "../ui/icons";
-import { Action, Hint, IconAction, TextField, dialogWidth, mono } from "../ui/kit";
+import { Action, Dialog, Hint, IconAction, TextField, dialogWidth, mono } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
 import { compareNames, plural, t } from "../i18n";
 import { copyText, draggedEntries, dropHighlight, heldModifiers, openMenu, size, when, type MenuEntry } from "./Files";
@@ -313,7 +313,7 @@ export function LocalOverlays() {
         ? t("The remote folder {path} does not exist.", { path: block.missing })
         : t("The local folder {path} does not exist.", { path: block.missing });
   return (
-    <Modal
+    <Dialog
       open={block !== undefined}
       onOpenChange={next => { if (!next) dismissSyncBlock(); }}
       title={t("Synchronized browsing")}
@@ -333,6 +333,6 @@ export function LocalOverlays() {
           <Hint>{t("Synchronized browsing turns off and only this side opens {path}.", { path: block.path || t("Drives") })}</Hint>
         </Column>
       ) : null}
-    </Modal>
+    </Dialog>
   );
 }

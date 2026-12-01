@@ -1,7 +1,8 @@
-import { Column, Pressable, Row, Scroll, Select, Text, Modal, type Style } from "@tarve/core";
+import { Column, Pressable, Row, Scroll, Select, Text, type Style } from "@tarve/core";
 import {
   activate,
   connect,
+  duplicateHost,
   editHost,
   newHost,
   openFiles,
@@ -14,8 +15,9 @@ import {
   type VaultRecord, dialogs, importScanned, refresh, scanImport, type ImportHost, type ImportScan, type ImportSource } from "../state/store";
 import { AgentCard } from "./AgentCard";
 import { AuditCard, AuditChip } from "./Audit";
+import { copyText, openMenu, type MenuEntry } from "./Files";
 import { Glyph } from "../ui/icons";
-import { ANDROID, Action, compact, dialogWidth, Field, gutter, Hint, IconAction, Label, Segments, TextField, mono, relativeTime, touch } from "../ui/kit";
+import { ANDROID, Action, compact, Dialog, dialogWidth, Field, gutter, Hint, IconAction, Label, Segments, TextField, mono, relativeTime, touch } from "../ui/kit";
 import { color, labels, radius } from "../ui/tokens";
 import { compareNames, t } from "../i18n";
 
@@ -72,17 +74,78 @@ export function QuickConnect({ bar = false }: { bar?: boolean }) {
   );
 }
 
+/** `ssh` as typed in a terminal, through the jump host when there is one. */
+function sshCommand(host: HostData): string {
+  const jump = host.jump ? ui.hosts.find(other => other.id === host.jump)?.data : undefined;
+  const parts = ["ssh"];
+  if (jump) parts.push("-J", address(jump));
+  if (host.port && host.port !== 22) parts.push("-p", String(host.port));
+  parts.push(host.user ? `${host.user}@${host.address}` : host.address);
+  return parts.join(" ");
+}
+
+function hostMenu(host: VaultRecord<HostData>): MenuEntry[] {
+  const items: MenuEntry[] = [
+    { icon: "play", label: t("Connect"), detail: "Enter", run: () => connect(host.id) },
+    { icon: "folder", label: t("Files"), run: () => openFiles(host.id) },
+  ];
+  if (ui.auditSettings.enabled) items.push({ icon: "shield", label: t("Security audit"), run: () => openAudit(host.id) });
+  items.push(
+    "-",
+    { icon: "pencil", label: t("Edit"), run: () => editHost(host.id) },
+    { icon: "copyPlus", label: t("Duplicate"), run: () => duplicateHost(host.id) },
+    "-",
+    { icon: "copy", label: t("Copy address"), detail: address(host.data), run: () => copyText(address(host.data)) },
+    { icon: "terminal", label: t("Copy the SSH command"), run: () => copyText(sshCommand(host.data)) },
+    "-",
+    { icon: "trash", label: t("Delete"), danger: true, run: () => askRemove(host.id) },
+  );
+  return items;
+}
+
+let removing: string | undefined;
+
+function askRemove(id: string): void {
+  removing = id;
+  refresh();
+}
+
+function RemoveHostDialog() {
+  const host = ui.hosts.find(record => record.id === removing);
+  const close = () => { removing = undefined; refresh(); };
+  return (
+    <Dialog
+      open={host !== undefined}
+      onOpenChange={open => { if (!open) close(); }}
+      title={t("Delete {name}?", { name: host?.data.name ?? "" })}
+      width={dialogWidth(420)}
+      closeOnOverlay
+      closeOnEscape
+      footer={
+        <Row gap={8} justify="end">
+          <Action label={t("Cancel")} onClick={close} />
+          <Action tone="danger" icon="trash" label={t("Delete")} onClick={() => { if (host) removeHost(host.id); close(); }} />
+        </Row>
+      }
+    >
+      <Text size={13} color={color.muted}>{t("The host and its saved password leave the vault, on every synced device too. Open sessions stay open.")}</Text>
+    </Dialog>
+  );
+}
+
 function HostRow({ host }: { host: VaultRecord<HostData> }) {
   const data = host.data;
   const active = hovered === host.id || ui.editing?.id === host.id;
   const narrow = compact();
   const jump = data.jump ? ui.hosts.find(other => other.id === data.jump)?.data.name : undefined;
   const audit = ui.auditSettings.enabled;
+  const context = (position: { x: number; y: number }) => openMenu(position.x, position.y, hostMenu(host));
   return (
     <Pressable
       key={host.id}
       focusable
       onClick={() => connect(host.id)}
+      onContextMenu={context}
       // Only entering counts: the leave the row reports when the pointer moves onto one of its
       // own buttons would hide the buttons under the pointer, and they flickered.
       onHover={inside => { if (inside && hovered !== host.id) hovered = host.id; }}
@@ -119,10 +182,10 @@ function HostRow({ host }: { host: VaultRecord<HostData> }) {
       </Row>
       {/* A finger has no hover: the buttons stay visible, and the row itself connects. */}
       <Row gap={2} style={{ opacity: active || touch() ? 1 : 0, width: narrow ? undefined : audit ? 128 : 96, shrink: 0, justify: "end" }}>
-        {audit && !ui.audits[host.id] && ui.auditRuns[host.id]?.state !== "running" ? <IconAction id={`host-${host.id}-audit`} icon="shield" label={t("Security audit of {name}", { name: data.name })} onClick={() => openAudit(host.id)} /> : null}
-        <IconAction id={`host-${host.id}-files`} icon="folder" label={t("Files on {name}", { name: data.name })} onClick={() => openFiles(host.id)} />
-        <IconAction id={`host-${host.id}-edit`} icon="pencil" label={t("Edit {name}", { name: data.name })} onClick={() => editHost(host.id)} />
-        {narrow ? null : <IconAction id={`host-${host.id}-connect`} icon="play" label={t("Connect to {name}", { name: data.name })} color={color.accent} onClick={() => connect(host.id)} />}
+        {audit && !ui.audits[host.id] && ui.auditRuns[host.id]?.state !== "running" ? <IconAction id={`host-${host.id}-audit`} icon="shield" label={t("Security audit of {name}", { name: data.name })} onClick={() => openAudit(host.id)} onContextMenu={context} /> : null}
+        <IconAction id={`host-${host.id}-files`} icon="folder" label={t("Files on {name}", { name: data.name })} onClick={() => openFiles(host.id)} onContextMenu={context} />
+        <IconAction id={`host-${host.id}-edit`} icon="pencil" label={t("Edit {name}", { name: data.name })} onClick={() => editHost(host.id)} onContextMenu={context} />
+        {narrow ? null : <IconAction id={`host-${host.id}-connect`} icon="play" label={t("Connect to {name}", { name: data.name })} color={color.accent} onClick={() => connect(host.id)} onContextMenu={context} />}
       </Row>
     </Pressable>
   );
@@ -196,7 +259,7 @@ function ImportHosts() {
   const withKeys = hosts.some(host => host.identityFile || host.hasKey);
   const allOn = hosts.length > 0 && chosen.length === hosts.length;
   return (
-    <Modal
+    <Dialog
       open={importOpen}
       onOpenChange={open => { importOpen = open; refresh(); }}
       title={t("Import hosts")}
@@ -274,7 +337,7 @@ function ImportHosts() {
         ) : null}
         <Hint>{t("Saved passwords come along, encrypted in the vault. FileZilla passwords behind its master password cannot be read: those hosts come without one. Termius has no export: its hosts are read from the app's own data.")}</Hint>
       </Column>
-    </Modal>
+    </Dialog>
   );
 }
 
@@ -306,7 +369,7 @@ function Editor() {
       ? { position: "absolute", left: 0, top: 0, right: 0, bottom: 0, background: color.panel, pointerEvents: "block" }
       : { width: 360, shrink: 1, minWidth: 300, background: color.panel, borderColor: color.line, borderWidth: { left: 1 } }}>
       <Row align="center" justify="between" style={{ height: 56, padding: { left: 20, right: 12 } }}>
-        <Text size={15} weight={650} color={color.text}>{editing.id ? t("Edit host") : t("New host")}</Text>
+        <Text size={15} weight={650} color={color.text}>{editing.id ? t("Edit host") : editing.copyOf ? t("Duplicate host") : t("New host")}</Text>
         <IconAction icon="x" label={t("Close")} onClick={() => { ui.editing = undefined; ui.error = undefined; }} />
       </Row>
       <Scroll flex={1}>
@@ -433,7 +496,7 @@ function Editor() {
         </Column>
       </Scroll>
       <Row gap={8} align="center" style={{ padding: 16, borderColor: color.line, borderWidth: { top: 1 } }}>
-        {editing.id ? <Action tone="danger" icon="trash" label={t("Delete")} onClick={() => removeHost(editing.id!)} /> : null}
+        {editing.id ? <Action tone="danger" icon="trash" label={t("Delete")} onClick={() => askRemove(editing.id!)} /> : null}
         <Row flex={1} />
         <Action label={t("Cancel")} onClick={() => { ui.editing = undefined; ui.error = undefined; }} />
         <Action tone="primary" label={t("Save")} onClick={saveHost} />
@@ -525,7 +588,8 @@ export function Hosts() {
         )}
       </Column>
       {ui.editing ? <Editor /> : null}
-        <ImportHosts />
+      <ImportHosts />
+      <RemoveHostDialog />
     </Row>
   );
 }

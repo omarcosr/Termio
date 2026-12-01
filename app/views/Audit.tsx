@@ -1,7 +1,7 @@
-import { Column, Modal, Pressable, Row, Scroll, Select, Text, clipboard, viewport } from "@tarve/core";
+import { Column, Pressable, Row, Scroll, Select, Text, clipboard, viewport } from "@tarve/core";
 import { AUDIT_CATEGORIES, auditCategoryOn, refresh, runAudit, toast, ui, type AuditFinding, type AuditReport, type AuditRun, type AuditSeverity } from "../state/store";
 import { Glyph } from "../ui/icons";
-import { Action, compact, dialogWidth, Hint, IconAction, mono, relativeTime } from "../ui/kit";
+import { Action, compact, Dialog, dialogWidth, Hint, IconAction, mono, relativeTime } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
 import { openSettingsPage } from "./Settings";
 import { t } from "../i18n";
@@ -326,7 +326,7 @@ export function Audit() {
   const name = host?.data.name ?? "server";
   const filtered = severityFilter !== "all" || categoryFilter !== "all";
   return (
-    <Modal open={hostId !== undefined} onOpenChange={open => { if (!open) ui.auditOpen = undefined; }} width={width} closeOnOverlay closeOnEscape showClose={false} style={{ maxWidth: "100%", padding: 0, background: color.panel, borderColor: color.lineStrong, borderWidth: 1, radius: 14 }}>
+    <Dialog open={hostId !== undefined} onOpenChange={open => { if (!open) ui.auditOpen = undefined; }} width={width} closeOnOverlay closeOnEscape showClose={false} style={{ maxWidth: "100%", padding: 0, background: color.panel, borderColor: color.lineStrong, borderWidth: 1, radius: 14 }}>
       <Column style={{ width, height, radius: 14, overflow: "hidden" }}>
         <Row align="center" gap={10} style={{ height: 58, shrink: 0, padding: { left: gutter, right: 14 }, borderColor: color.line, borderWidth: { bottom: 1 } }}>
           <Glyph name="shield" size={17} color={color.accent} />
@@ -365,6 +365,6 @@ export function Audit() {
           </Column>
         </Scroll>
       </Column>
-    </Modal>
+    </Dialog>
   );
 }

@@ -10,6 +10,7 @@ import { loadNameFilters } from "./filters";
 import { loadCommandUse } from "./commands";
 import { loadFolderHistory, noteFolder } from "./folderHistory";
 import { loadShortcuts } from "./shortcuts";
+import { loadMonitorSettings, parseStats, type ServerStats } from "./monitor";
 import { openStartFolder } from "./folders";
 import { appendLog, logLine, type SftpLogLine } from "./sftpLog";
 import { keepAlive, openExternal, secureStore, toast as showToast, type KeepAlive, clipboard, store } from "@tarve/core";
@@ -87,6 +88,10 @@ export interface SessionInfo {
   /** `agent`: resumable, over QUIC; `ssh`: a plain SSH channel. */
   transport?: "agent" | "ssh";
   forwards: { label: string; ok: boolean; message?: string }[];
+  /** The server's last resource sample; kept through a reconnect. */
+  stats?: ServerStats;
+  /** Why the server sends no samples, when it cannot. */
+  statsUnavailable?: string;
 }
 
 export interface RemoteEntry {
@@ -216,7 +221,8 @@ export const ui = store({
   known: [] as VaultRecord<KnownHostData>[],
   search: "",
   /** The host being edited in the side panel (`id` undefined for a new one). */
-  editing: undefined as { id?: string; data: HostData } | undefined,
+  /** `copyOf`: a duplicate not saved yet, which takes that host's saved secrets. */
+  editing: undefined as { id?: string; copyOf?: string; data: HostData } | undefined,
   tabs: [] as Tab[],
   /** `home` or a tab id. */
   active: "home" as "home" | number,
@@ -516,6 +522,7 @@ export function reload(): void {
   loadCommandUse(list);
   loadFolderHistory(list);
   loadShortcuts(list);
+  loadMonitorSettings(list);
   const targets = core().call<Record<SyncProvider, VaultRecord<SyncSettings> | null>>({ op: "sync.settings" });
   ui.syncTargets = {};
   for (const provider of ["r2", "s3"] as const) {
@@ -540,6 +547,16 @@ export function editHost(id: string): void {
   render();
 }
 
+/** Opens the editor on an unsaved copy; saving it copies the password and passphrase in the core. */
+export function duplicateHost(id: string): void {
+  const host = ui.hosts.find(record => record.id === id);
+  if (!host) return;
+  const { lastConnected: _, ...data } = host.data;
+  ui.editing = { copyOf: id, data: { ...data, name: t("{name} (copy)", { name: data.name }) } };
+  ui.error = undefined;
+  render();
+}
+
 export function saveHost(): void {
   const editing = ui.editing;
   if (!editing) return;
@@ -551,7 +568,8 @@ export function saveHost(): void {
   if (!data.name) data.name = data.address;
   // An empty password field means "keep the stored one".
   if (!data.password) delete data.password;
-  void attemptAsync<VaultRecord<HostData>>({ op: "records.put", kind: "host", id: editing.id, data }).then(saved => {
+  const secretsFrom = editing.id ? undefined : editing.copyOf;
+  void attemptAsync<VaultRecord<HostData>>({ op: "records.put", kind: "host", id: editing.id, secretsFrom, data }).then(saved => {
     if (!saved) return;
     if (ui.editing === editing) ui.editing = undefined;
     reload();
@@ -2208,6 +2226,15 @@ export function listen(): () => void {
         // Why the agent is not in use: the status bar's "make this session resumable" chip already says it.
         else if (event.kind === "agent") return;
         else if (event.kind === "reconnect") info.reason = detail;
+        else if (event.kind === "stats") {
+          const stats = parseStats(detail);
+          if (!stats) return;
+          info.stats = stats;
+          info.statsUnavailable = undefined;
+        } else if (event.kind === "stats.unavailable") {
+          info.stats = undefined;
+          info.statsUnavailable = detail;
+        }
         else if (event.kind === "forward.up" || event.kind === "forward.error") {
           const label = detail.split(" ")[0]!;
           const rest = detail.slice(label.length + 1);

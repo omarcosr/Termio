@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use termio_sync::{R2Config, R2Store};
 use termio_transport::agent::AgentShell;
+use termio_transport::monitor::Monitor;
 use termio_transport::ssh::{Auth, ChmodScope, Forward, HostKey, RemoteEntry, SearchQuery, Sftp, SshShell, Target, Verifier, runtime};
 use termio_vault::{Record, Vault};
 use tokio::sync::oneshot;
@@ -309,6 +310,12 @@ fn target_from(vault: &Vault, id: &str, depth: usize) -> Result<Target, String> 
                 .collect()
         })
         .unwrap_or_default();
+    let default = Monitor::default();
+    let monitor = match vault.get("monitor").filter(|record| record.kind == "settings") {
+        _ if depth > 0 => Monitor { enabled: false, ..default },
+        Some(settings) => Monitor::new(settings.data["enabled"].as_bool().unwrap_or(default.enabled), settings.data["interval"].as_f64().unwrap_or(default.interval.as_secs_f64())),
+        None => default,
+    };
     Ok(Target {
         host: address.to_owned(),
         port: port(&data["port"]).unwrap_or(22),
@@ -316,6 +323,7 @@ fn target_from(vault: &Vault, id: &str, depth: usize) -> Result<Target, String> 
         auth,
         jump,
         forwards,
+        monitor,
     })
 }
 
@@ -382,7 +390,19 @@ pub fn call(operation: &str, request: &Value) -> Option<Result<Value, String>> {
             if kind == "settings" && TARGETS.iter().any(|(_, id)| request["id"].as_str() == Some(id)) {
                 return Err("use sync.configure".into());
             }
-            let record = put(vault, kind, request["id"].as_str(), request["data"].clone())?;
+            let mut data = request["data"].clone();
+            // A duplicate keeps the original's secrets, which the UI never sees.
+            if request["id"].is_null()
+                && let Some(source) = request["secretsFrom"].as_str().and_then(|id| vault.get(id)).filter(|source| source.kind == kind)
+                && let Some(map) = data.as_object_mut()
+            {
+                for field in secret_fields(kind) {
+                    if !map.contains_key(*field) && let Some(kept) = source.data.get(*field) {
+                        map.insert((*field).to_owned(), kept.clone());
+                    }
+                }
+            }
+            let record = put(vault, kind, request["id"].as_str(), data)?;
             Ok(public(&record))
         })
         .inspect(|_| sync_in_background()),
@@ -1296,6 +1316,17 @@ mod tests {
         let target = with_vault(|vault| target_from(vault, id, 0)).unwrap();
         assert!(matches!(&target.auth[..], [Auth::Password(password)] if password.as_str() == "hunter2"), "the stored password is kept");
         assert_eq!((target.port, target.user.as_str()), (22, "root"));
+
+        // A duplicate names the host it copies: the password comes along without passing the UI.
+        let mut copy = host["data"].clone();
+        copy["name"] = json!("production (copy)");
+        let copied = ok("records.put", json!({ "kind": "host", "secretsFrom": id, "data": copy }));
+        let copied_id = copied["id"].as_str().unwrap();
+        assert_ne!(copied_id, id);
+        assert_eq!(copied["data"]["hasPassword"], true);
+        let target = with_vault(|vault| target_from(vault, copied_id, 0)).unwrap();
+        assert!(matches!(&target.auth[..], [Auth::Password(password)] if password.as_str() == "hunter2"), "the duplicate signs in like the original");
+        ok("records.remove", json!({ "id": copied_id }));
 
         let key = ok("keys.generate", json!({ "name": "laptop" }));
         assert!(key["data"]["public"].as_str().unwrap().starts_with("ssh-ed25519 "));

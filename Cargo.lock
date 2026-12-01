@@ -3066,6 +3066,7 @@ dependencies = [
  "portable-pty",
  "russh",
  "russh-sftp",
+ "serde_json",
  "termio-agent",
  "tokio",
  "zeroize",

@@ -1,8 +1,8 @@
-import { Column, Modal, Pressable, Row, Scroll, Text } from "@tarve/core";
+import { Column, Pressable, Row, Scroll, Text } from "@tarve/core";
 import { cancelSearch, downloadFound, joinPath, refresh, searchRemote, type FilesInfo, type Found, type SearchQuery } from "../state/store";
 import { navigateRemote } from "../state/local";
 import { Glyph } from "../ui/icons";
-import { compact, dialogWidth, Action, Hint, IconAction, Label, TextField, mono } from "../ui/kit";
+import { compact, Dialog, dialogWidth, Action, Hint, IconAction, Label, TextField, mono } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
 import { locale, plural, t } from "../i18n";
 import { size } from "./Files";
@@ -177,7 +177,7 @@ export function RemoteSearchDialog() {
     ? `${t("Searching…")} ${plural(open.found.length, "{count} found", "{count} found")}`
     : open.error ?? (open.count !== undefined ? plural(open.count, "{count} found", "{count} found") : open.found.length ? `${t("Stopped.")} ${plural(open.found.length, "{count} found", "{count} found")}` : "");
   return (
-    <Modal
+    <Dialog
       open={open !== undefined}
       onOpenChange={next => { if (!next) closeSearch(); }}
       title={t("Find files")}
@@ -215,6 +215,6 @@ export function RemoteSearchDialog() {
           ) : null}
         </Column>
       ) : null}
-    </Modal>
+    </Dialog>
   );
 }

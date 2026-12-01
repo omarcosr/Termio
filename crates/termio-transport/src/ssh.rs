@@ -5,6 +5,7 @@
 //! Tuned for long, slow links: TCP_NODELAY so keystrokes are not held back, zlib compression
 //! offered first, and keepalives that notice a dead link in under a minute.
 
+use crate::monitor::Monitor;
 use crate::{Sink, Transport};
 use russh::client::{self, AuthResult, Handle};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -48,6 +49,7 @@ pub struct Target {
     /// Reach this target through another SSH server (ProxyJump).
     pub jump: Option<Box<Target>>,
     pub forwards: Vec<Forward>,
+    pub monitor: Monitor,
 }
 
 /// What the caller is asked about a server's key.
@@ -330,8 +332,11 @@ async fn session(target: &Target, size: &mut Size, verifier: Arc<dyn Verifier>, 
     if let Err(error) = channel.request_shell(false).await {
         return Ended::Lost(fail("start the shell", error));
     }
-    let forwards: Vec<_> = target.forwards.iter().map(|rule| forward(handle.clone(), rule.clone(), sink.clone())).collect();
-    let stop = |forwards: &[tokio::task::JoinHandle<()>]| forwards.iter().for_each(|task| task.abort());
+    let mut tasks: Vec<_> = target.forwards.iter().map(|rule| forward(handle.clone(), rule.clone(), sink.clone())).collect();
+    if target.monitor.enabled {
+        tasks.push(crate::monitor::spawn(handle.clone(), target.monitor.interval, sink.clone()));
+    }
+    let stop = |tasks: &[tokio::task::JoinHandle<()>]| tasks.iter().for_each(|task| task.abort());
     sink.status("connected");
     let mut latency = Latency { sent: None, average: None, reported: None };
     let mut exit = None;
@@ -375,7 +380,7 @@ async fn session(target: &Target, size: &mut Size, verifier: Arc<dyn Verifier>, 
             },
         }
     };
-    stop(&forwards);
+    stop(&tasks);
     ended
 }
 
@@ -1095,6 +1100,13 @@ mod tests {
         sftp_limit: Option<usize>,
         /// SFTP channels this connection started: each connection gets its own copy.
         sftp_started: usize,
+        /// Commands it was asked to run other than the agent, which it refuses, and any input
+        /// sent on their channels.
+        execs: Arc<Mutex<std::collections::HashMap<ChannelId, (String, Vec<u8>)>>>,
+        /// Session channels the client has not closed.
+        open: Arc<Mutex<std::collections::HashSet<ChannelId>>>,
+        /// How long the next session channel takes to open, as over a link that stalls.
+        stall: Arc<Mutex<Duration>>,
     }
 
     impl server::Server for Echo {
@@ -1112,19 +1124,29 @@ mod tests {
         }
 
         async fn channel_open_session(&mut self, channel: Channel<Msg>, reply: server::ChannelOpenHandle, _session: &mut Session) -> Result<(), Self::Error> {
+            let stall = std::mem::take(&mut *self.stall.lock().unwrap());
+            tokio::time::sleep(stall).await;
             self.shells.lock().unwrap().push(channel.id());
+            self.open.lock().unwrap().insert(channel.id());
             self.channels.lock().unwrap().insert(channel.id(), channel);
             reply.accept().await;
             Ok(())
         }
 
+        async fn channel_close(&mut self, channel: ChannelId, _session: &mut Session) -> Result<(), Self::Error> {
+            self.open.lock().unwrap().remove(&channel);
+            Ok(())
+        }
+
         async fn exec_request(&mut self, channel: ChannelId, command: &[u8], session: &mut Session) -> Result<(), Self::Error> {
-            session.channel_success(channel)?;
             let command = String::from_utf8_lossy(command);
             if !command.contains("termio-agent") {
-                session.close(channel)?;
+                // A restricted server, like a device's CLI: a command it does not know is refused.
+                self.execs.lock().unwrap().insert(channel, (command.into_owned(), Vec::new()));
+                session.channel_failure(channel)?;
                 return Ok(());
             }
+            session.channel_success(channel)?;
             if !self.agent {
                 session.data(channel, &b"TERMIO-AGENT-MISSING\n"[..])?;
                 session.eof(channel)?;
@@ -1204,6 +1226,10 @@ mod tests {
         }
 
         async fn data(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+            if let Some((_, input)) = self.execs.lock().unwrap().get_mut(&channel) {
+                input.extend_from_slice(data);
+                return Ok(());
+            }
             if !self.shells.lock().unwrap().contains(&channel) {
                 return Ok(());
             }
@@ -1236,16 +1262,22 @@ mod tests {
     async fn serve_agents(agent: bool) -> (u16, Arc<Mutex<Vec<(u32, u32)>>>, String, Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>) {
         let sizes = Arc::new(Mutex::new(Vec::new()));
         let agents: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
-        let (port, fingerprint) = listen(Echo { sizes: sizes.clone(), shells: Arc::default(), channels: Arc::default(), files: Arc::default(), agent, agents: agents.clone(), sftp_limit: None, sftp_started: 0 }).await;
+        let (port, fingerprint) = listen(Echo { sizes: sizes.clone(), shells: Arc::default(), channels: Arc::default(), files: Arc::default(), agent, agents: agents.clone(), sftp_limit: None, sftp_started: 0, execs: Arc::default(), open: Arc::default(), stall: Arc::default() }).await;
         (port, sizes, fingerprint, agents)
     }
 
     /// A server for the SFTP tests, with `sftp_limit` SFTP channels per connection: its port and
     /// its files.
     async fn serve_files(sftp_limit: Option<usize>) -> (u16, Arc<Mutex<MemoryFs>>) {
-        let files: Arc<Mutex<MemoryFs>> = Arc::default();
-        let (port, _) = listen(Echo { sizes: Arc::default(), shells: Arc::default(), channels: Arc::default(), files: files.clone(), agent: false, agents: Arc::default(), sftp_limit, sftp_started: 0 }).await;
-        (port, files)
+        let (port, echo) = serve_echo(sftp_limit).await;
+        (port, echo.files)
+    }
+
+    /// Like `serve_files`, with the server itself, to look at what it saw.
+    async fn serve_echo(sftp_limit: Option<usize>) -> (u16, Echo) {
+        let echo = Echo { sizes: Arc::default(), shells: Arc::default(), channels: Arc::default(), files: Arc::default(), agent: false, agents: Arc::default(), sftp_limit, sftp_started: 0, execs: Arc::default(), open: Arc::default(), stall: Arc::default() };
+        let (port, _) = listen(echo.clone()).await;
+        (port, echo)
     }
 
     /// Runs `server` on a free port: the port and the host key's fingerprint.
@@ -1300,7 +1332,12 @@ mod tests {
     }
 
     fn wait_for(what: &str, test: impl Fn() -> bool) {
-        for _ in 0..500 {
+        wait_up_to(what, Duration::from_secs(5), test)
+    }
+
+    fn wait_up_to(what: &str, limit: Duration, test: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while started.elapsed() < limit {
             if test() {
                 return;
             }
@@ -1310,7 +1347,7 @@ mod tests {
     }
 
     fn target(port: u16, password: &str) -> Target {
-        Target { host: "127.0.0.1".into(), port, user: "termio".into(), auth: vec![Auth::Password(Zeroizing::new(password.into()))], jump: None, forwards: Vec::new() }
+        Target { host: "127.0.0.1".into(), port, user: "termio".into(), auth: vec![Auth::Password(Zeroizing::new(password.into()))], jump: None, forwards: Vec::new(), monitor: Monitor { enabled: false, ..Monitor::default() } }
     }
 
     #[test]
