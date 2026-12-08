@@ -1,6 +1,6 @@
 {
   "name": "termio",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "private": true,
   "description": "SSH terminal for slow and distant links",
   "type": "module",
@@ -41,7 +41,7 @@
   },
   "tarve": {
     "name": "Termio",
-    "version": "0.2.7",
+    "version": "0.2.8",
     "description": "SSH terminal for slow and distant links",
     "publisher": "Termio",
     "copyright": "Copyright (c) 2026 Termio",
