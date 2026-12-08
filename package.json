@@ -2,8 +2,8 @@
   "name": "termio",
   "version": "0.2.7",
   "private": true,
-  "type": "module",
   "description": "SSH terminal for slow and distant links",
+  "type": "module",
   "scripts": {
     "start": "bun app/desktop.tsx",
     "dev": "tarve dev app/desktop.tsx",
@@ -29,18 +29,15 @@
     "icon": "powershell -ExecutionPolicy Bypass -File scripts/make-icon.ps1",
     "build": "cargo build --release -p termio-core && tarve build app/desktop.tsx --runtime txiki --outfile dist/Termio.exe",
     "package": "tarve package dist/Termio.exe --format zip,setup --entry app/desktop.tsx --out dist/packages",
-    "release": "bun scripts/release.ts"
-  },
-  "updates": {
-    "repo": "omarcosr/Termio",
-    "publicKey": "QIRO33rI9MQnETST+fFfutRuU1gmdBk2rgTy68TWCXw="
+    "release": "bun scripts/release.ts",
+    "ship": "bun scripts/ship.ts"
   },
   "dependencies": {
     "@tarve/core": "0.14.0-alpha"
   },
   "devDependencies": {
-    "typescript": "^5.9.0",
-    "@types/bun": "latest"
+    "@types/bun": "latest",
+    "typescript": "^5.9.0"
   },
   "tarve": {
     "name": "Termio",
@@ -51,7 +48,9 @@
     "icon": "./assets/icon.png",
     "appId": "Termio.App",
     "android": {
-      "permissions": ["FOREGROUND_SERVICE_SPECIAL_USE"]
+      "permissions": [
+        "FOREGROUND_SERVICE_SPECIAL_USE"
+      ]
     },
     "tarvePluginApi": 1,
     "plugin": "./app/core/plugin.ts",
@@ -61,5 +60,9 @@
       "android-arm64": "./target/aarch64-linux-android/release/libtermio_core.so",
       "android-x64": "./target/x86_64-linux-android/release/libtermio_core.so"
     }
+  },
+  "updates": {
+    "repo": "omarcosr/Termio",
+    "publicKey": "QIRO33rI9MQnETST+fFfutRuU1gmdBk2rgTy68TWCXw="
   }
 }
