@@ -36,7 +36,7 @@ import { Glyph, type IconId } from "../ui/icons";
 import { ANDROID, touch, Action, compact, Dialog, dialogWidth, IconAction, InfoTip, mono, TextField, Hint, Label } from "../ui/kit";
 import { byUse, noteCommand } from "../state/commands";
 import { shortcutText, type ShortcutAction } from "../state/shortcuts";
-import { color, font, radius, labels } from "../ui/tokens";
+import { color, font, radius, labels, shadow } from "../ui/tokens";
 import { cancelPath, closeFileMenu, FileOverlays, Files } from "./Files";
 import { closeBookmarks } from "./Bookmarks";
 import { HostKeyPrompt } from "./HostKeyPrompt";
@@ -288,7 +288,7 @@ function NewTabMenu({ id }: { id: string }) {
           <Glyph name="plus" size={15} color={newMenuOpen ? color.text : color.muted} />
         </Pressable>
       }
-      contentStyle={{ width: Math.min(320, viewport().width - 16), padding: 6, gap: 2, radius: radius.panel, background: color.panel, borderColor: color.line, borderWidth: 1, boxShadow: "0 10px 28px #00000066" }}
+      contentStyle={{ width: Math.min(320, viewport().width - 16), padding: 6, gap: 2, radius: radius.panel, background: color.panel, borderColor: color.line, borderWidth: 1, boxShadow: shadow }}
     >
       <NewMenuItem id={`${id}-local`} mark={<Glyph name="terminal" size={14} color={color.accent} />} title={t("Local terminal")} detail={t("local shell")} onClick={() => pickNew(openLocal)} />
       <Row style={{ height: 1, background: color.line, margin: { top: 4, bottom: 4, left: 4, right: 4 } }} />
@@ -612,7 +612,7 @@ function SessionOverlay({ info }: { info: SessionInfo }) {
   const title = closed ? (info.reason ? t("Disconnected") : t("Session ended")) : reconnecting ? t("Link lost, reconnecting") : info.status === "authenticating" ? t("Signing in")  : t("Connecting");
   return (
     <Column align="center" justify="center" style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, background: closed || reconnecting ? "#0d0f12b3" : "transparent" }}>
-      <Column gap={12} align="center" style={{ padding: { top: 22, bottom: 22, left: 28, right: 28 }, minWidth: dialogWidth(300), maxWidth: dialogWidth(420), background: color.panel, radius: radius.panel, borderColor: color.line, borderWidth: 1, boxShadow: { y: 14, blur: 40, color: "#00000080" } }}>
+      <Column gap={12} align="center" style={{ padding: { top: 22, bottom: 22, left: 28, right: 28 }, minWidth: dialogWidth(300), maxWidth: dialogWidth(420), background: color.panel, radius: radius.panel, borderColor: color.line, borderWidth: 1 }}>
         <Text size={15} weight={650} color={color.text}>{title}</Text>
         {host ? <Text size={12.5} color={color.muted} style={mono}>{`${host.data.user || "root"}@${host.data.address}${host.data.port && host.data.port !== 22 ? `:${host.data.port}` : ""}`}</Text> : null}
         {info.reason ? <Text size={12.5} color={reconnecting ? color.muted : color.danger} style={{ textAlign: "center", maxWidth: dialogWidth(360) - 56 }}>{info.reason}</Text> : null}
@@ -691,7 +691,7 @@ function StatusBar({ info, panes }: { info: SessionInfo; panes: number }) {
       {narrow ? null : <IconAction id={`pane-${info.session}-split-right`} icon="columns" size={24} label={t("Split right")} onClick={() => split("row")} />}
       {narrow ? null : <IconAction id={`pane-${info.session}-split-down`} icon="rows" size={24} label={t("Split down")} onClick={() => split("column")} />}
       {info.host && info.transport === "ssh" && !ANDROID ? <AgentChip hostId={info.host} session={info.session} /> : null}
-      {info.host ? <AuditButton hostId={info.host} /> : null}
+      {info.host ? <AuditButton id={`pane-${info.session}-audit`} hostId={info.host} /> : null}
       {info.host ? <IconAction id={`pane-${info.session}-files`} icon="folder" size={24} label={t("Open files")} onClick={() => openFiles(info.host!)} /> : null}
       {panes > 1 ? <IconAction id={`pane-${info.session}-close`} icon="x" size={24} label={t("Close pane")} onClick={() => closePane(info.session)} /> : null}
       </Row>

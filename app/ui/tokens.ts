@@ -64,3 +64,6 @@ export const font = {
 } as const;
 
 export const radius = { control: 7, panel: 12 } as const;
+
+/** Only for what floats over content (menus, popovers); the border does the rest. */
+export const shadow = { y: 2, blur: 6, color: "#00000040" };

@@ -3,7 +3,7 @@ import { t } from "../i18n";
 import { refresh } from "../state/store";
 import { Glyph } from "../ui/icons";
 import { mono } from "../ui/kit";
-import { color, radius } from "../ui/tokens";
+import { color, radius, shadow } from "../ui/tokens";
 
 /** The pick after an arrow key over `count` folders, wrapping at both ends; undefined for any other key. */
 export function nextPick(key: string, pick: number | undefined, count: number): number | undefined {
@@ -29,7 +29,7 @@ export function HistoryList(props: { id: string; folders: string[]; pick?: numbe
       id={props.id}
       portal
       gap={1}
-      style={{ position: "absolute", top: 36, left: 0, width: "100%", zIndex: 1000, padding: 6, radius: radius.panel, background: color.panel, borderColor: color.line, borderWidth: 1, boxShadow: "0 10px 28px #00000066", pointerEvents: "block", positionTryFallbacks: "flip-block" }}
+      style={{ position: "absolute", top: 36, left: 0, width: "100%", zIndex: 1000, padding: 6, radius: radius.panel, background: color.panel, borderColor: color.line, borderWidth: 1, boxShadow: shadow,pointerEvents: "block", positionTryFallbacks: "flip-block" }}
     >
       <Row style={{ padding: { left: 8, top: 2, bottom: 4 }, pointerEvents: "none" }}>
         <Text size={11.5} weight={650} color={color.faint}>{t("Frequent folders")}</Text>

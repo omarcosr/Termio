@@ -271,10 +271,10 @@ export function AuditChip({ hostId }: { hostId: string }) {
 }
 
 /** The audit where a host's session shows: its report badge once there is one, else a shield that opens the audit. */
-export function AuditButton({ hostId, size = 24 }: { hostId: string; size?: number }) {
+export function AuditButton({ id, hostId, size = 24 }: { id: string; hostId: string; size?: number }) {
   if (!ui.auditSettings.enabled) return null;
   if (ui.audits[hostId] || ui.auditRuns[hostId]?.state === "running") return <AuditChip hostId={hostId} />;
-  return <IconAction id={`audit-${hostId}-${size}`} icon="shield" size={size} label={t("Security audit of this server")} onClick={() => { ui.auditOpen = hostId; }} />;
+  return <IconAction id={id} icon="shield" size={size}label={t("Security audit of this server")} onClick={() => { ui.auditOpen = hostId; }} />;
 }
 
 /** The audit in the host editor: what the last run found and the way to the full report. */

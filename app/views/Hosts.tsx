@@ -24,7 +24,6 @@ import { compareNames, t } from "../i18n";
 let quick = "";
 /** Whether the title bar has room for the quick-connect field; the hosts page shows it otherwise. */
 export const quickBar = { shown: false };
-let hovered: string | undefined;
 
 export function address(host: HostData): string {
   const user = host.user ? `${host.user}@` : "";
@@ -135,7 +134,7 @@ function RemoveHostDialog() {
 
 function HostRow({ host }: { host: VaultRecord<HostData> }) {
   const data = host.data;
-  const active = hovered === host.id || ui.editing?.id === host.id;
+  const active = ui.editing?.id === host.id;
   const narrow = compact();
   const jump = data.jump ? ui.hosts.find(other => other.id === data.jump)?.data.name : undefined;
   const audit = ui.auditSettings.enabled;
@@ -146,9 +145,6 @@ function HostRow({ host }: { host: VaultRecord<HostData> }) {
       focusable
       onClick={() => connect(host.id)}
       onContextMenu={context}
-      // Only entering counts: the leave the row reports when the pointer moves onto one of its
-      // own buttons would hide the buttons under the pointer, and they flickered.
-      onHover={inside => { if (inside && hovered !== host.id) hovered = host.id; }}
       onKeyDown={key => { if (key === "Enter") connect(host.id); }}
       style={{
         direction: "row",
@@ -159,6 +155,7 @@ function HostRow({ host }: { host: VaultRecord<HostData> }) {
         radius: radius.control,
         background: ui.editing?.id === host.id ? color.raised : "transparent",
         hover: { background: color.raised },
+        group: true,
         focusVisible: { outlineWidth: 2, outlineColor: color.accent },
       }}
     >
@@ -181,7 +178,8 @@ function HostRow({ host }: { host: VaultRecord<HostData> }) {
         {narrow ? null : <Text size={11.5} color={color.faint} style={{ width: 84, textAlign: "end", whiteSpace: "nowrap" }}>{relativeTime(data.lastConnected)}</Text>}
       </Row>
       {/* A finger has no hover: the buttons stay visible, and the row itself connects. */}
-      <Row gap={2} style={{ opacity: active || touch() ? 1 : 0, width: narrow ? undefined : audit ? 128 : 96, shrink: 0, justify: "end" }}>
+      {/* The native hover state shows them, so the pointer does not wait on a re-render of the app. */}
+      <Row gap={2} style={{ opacity: active || touch() ? 1 : 0, groupHover: { opacity: 1 }, width: narrow ? undefined : audit ? 128 : 96, shrink: 0, justify: "end" }}>
         {audit && !ui.audits[host.id] && ui.auditRuns[host.id]?.state !== "running" ? <IconAction id={`host-${host.id}-audit`} icon="shield" label={t("Security audit of {name}", { name: data.name })} onClick={() => openAudit(host.id)} onContextMenu={context} /> : null}
         <IconAction id={`host-${host.id}-files`} icon="folder" label={t("Files on {name}", { name: data.name })} onClick={() => openFiles(host.id)} onContextMenu={context} />
         <IconAction id={`host-${host.id}-edit`} icon="pencil" label={t("Edit {name}", { name: data.name })} onClick={() => editHost(host.id)} onContextMenu={context} />

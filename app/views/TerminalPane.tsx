@@ -4,7 +4,7 @@ import { SURFACE_KIND, core, type KeyInput, type Modifiers, type PointerPhase } 
 import { dialogs, previewAppearance, refresh, saveAppearance, toast, ui } from "../state/store";
 import { Glyph } from "../ui/icons";
 import { mono, touch } from "../ui/kit";
-import { color, radius } from "../ui/tokens";
+import { color, radius, shadow } from "../ui/tokens";
 import { t } from "../i18n";
 
 /** The node id of a session's surface: pointer and keyboard events name it. */
@@ -404,7 +404,7 @@ export function SelectionOverlay({ session }: { session: number }) {
       <Handle session={session} which="end" at={{ x: shown.end.x, y: shown.end.y }} />
       <Row
         align="center"
-        style={{ position: "absolute", left, top, height: 44, padding: { left: 2, right: 2 }, background: color.raised, radius: 22, borderColor: color.lineStrong, borderWidth: 1, boxShadow: { y: 6, blur: 18, color: "#00000080" } }}
+        style={{ position: "absolute", left, top, height: 44, padding: { left: 2, right: 2 }, background: color.raised, radius: 22, borderColor: color.lineStrong, borderWidth: 1, boxShadow: shadow }}
       >
         <ToolbarAction label={t("Copy")} onClick={() => copySelection(session)} />
         <ToolbarAction label={t("Paste")} onClick={() => { clearSelection(session); paste(session); }} />

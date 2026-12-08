@@ -127,7 +127,7 @@ export function Unlock() {
         key={`card-${ui.phase}`}
         gap={22}
         motionFrom={{ opacity: 0, transform: { y: 18, scale: 0.98 } }}
-        style={{ width: joining ? 460 : 380, maxWidth: "100%", padding: compact() ? 20 : 28, background: color.panel, radius: radius.panel, borderColor: color.line, borderWidth: 1, boxShadow: { y: 18, blur: 48, color: "#00000066" }, opacity: 1, transform: { y: 0, scale: 1 }, transition: { opacity: { duration: 240, easing: "easeOut" }, transform: { duration: 420, easing: "spring" } } }}
+        style={{ width: joining ? 460 : 380, maxWidth: "100%", padding: compact() ? 20 : 28, background: color.panel, radius: radius.panel, borderColor: color.line, borderWidth: 1, opacity: 1, transform: { y: 0, scale: 1 }, transition: { opacity: { duration: 240, easing: "easeOut" }, transform: { duration: 420, easing: "spring" } } }}
       >
         <Row gap={10} align="center">
           <Row style={{ width: 30, height: 30, radius: 8, background: color.accent, align: "center", justify: "center" }}>

@@ -2,7 +2,7 @@ import { Column, Pressable, Row, Scroll, Text, clipboard, viewport, type Style }
 import { answerConflict, browse, cancelAll, cancelTransfer, chmodEntries, clearTransfers, CONFLICT_ACTIONS, dialogs, editRemote, refresh, toast, joinPath, makeDirectory, makeFile, moveEntries, openLocalFile, parentPath, pauseTransfers, removeEntries, resumeHeld, renameEntry, retryFailed, retryTransfer, revealLocal, saveDownloads, ui, uploadEdited, uploadFiles, type ChmodScope, type ConflictAction, type FileFacts, type FilesInfo, type RemoteEntry, type Transfer } from "../state/store";
 import { Glyph, type IconId } from "../ui/icons";
 import { compact, Dialog, dialogWidth, touch, Action, ANDROID, Hint, IconAction, Label, TextField, mono } from "../ui/kit";
-import { color, radius } from "../ui/tokens";
+import { color, radius, shadow } from "../ui/tokens";
 import { compareNames, locale, plural, t } from "../i18n";
 import { hiddenByFilters, nameHider } from "../state/filters";
 import { BookmarksButton, bookmarksOpen } from "./Bookmarks";
@@ -982,7 +982,7 @@ function FileMenu() {
       portal
       dismissOnOutside
       onOutsideClick={() => { menu = undefined; refresh(); }}
-      style={{ position: "absolute", left, top, width: MENU_WIDTH, zIndex: 1000, padding: 6, gap: 2, radius: radius.panel, background: color.panel, borderColor: color.line, borderWidth: 1, boxShadow: "0 10px 28px #00000066" }}
+      style={{ position: "absolute", left, top, width: MENU_WIDTH, zIndex: 1000, padding: 6, gap: 2, radius: radius.panel, background: color.panel, borderColor: color.line, borderWidth: 1, boxShadow: shadow }}
     >
       {items.map((item, index) => item === "-"
         ? <Row key={`separator-${index}`} style={{ height: SEPARATOR - 2, align: "center" }}><Row style={{ flex: 1, height: 1, background: color.line }} /></Row>
