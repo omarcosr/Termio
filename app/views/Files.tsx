@@ -453,13 +453,13 @@ function EntryRow({ files, entry, index }: { files: FilesInfo; entry: RemoteEntr
       {/* A phone shows the actions of the selected row only, where the size column was. */}
       {/* Beside the local pane the name needs the room: the actions show on the selected row only. */}
       <Row gap={2} style={compact() || paneShown(files) ? { display: selected ? "flex" : "none", shrink: 0 } : { width: ACTIONS_WIDTH, justify: "end", opacity: selected ? 1 : 0.0 }}>
-        {entry.directory ? null : <IconAction icon="download" label={t("Download {name}", { name: entry.name })} onClick={() => saveDownloads(files, [entry])} onContextMenu={context} />}
+        {entry.directory ? null : <IconAction id={`files-entry-${files.id}-${index}-download`} icon="download" label={t("Download {name}", { name: entry.name })} onClick={() => saveDownloads(files, [entry])} onContextMenu={context} />}
         {/* Android has no editors to hand a file to. */}
-        {entry.directory || ANDROID ? null : <IconAction icon="code" label={t("Open {name} in the editor", { name: entry.name })} onClick={() => editRemote(files, entry)} onContextMenu={context} />}
-        <IconAction icon="pencil" label={t("Rename {name}", { name: entry.name })} onClick={() => startRename(files, entry)} onContextMenu={context} />
+        {entry.directory || ANDROID ? null : <IconAction id={`files-entry-${files.id}-${index}-edit`} icon="code" label={t("Open {name} in the editor", { name: entry.name })} onClick={() => editRemote(files, entry)} onContextMenu={context} />}
+        <IconAction id={`files-entry-${files.id}-${index}-rename`} icon="pencil" label={t("Rename {name}", { name: entry.name })} onClick={() => startRename(files, entry)} onContextMenu={context} />
         {/* A touch screen has no right click: its permissions sit with the row's actions. */}
-        {touch() ? <IconAction icon="lock" label={t("Permissions of {name}", { name: entry.name })} onClick={() => openPermissions(files, [entry])} /> : null}
-        <IconAction icon="trash" label={t("Delete {name}", { name: entry.name })} onClick={() => confirmDelete(files, [entry])} onContextMenu={context} />
+        {touch() ? <IconAction id={`files-entry-${files.id}-${index}-permissions`} icon="lock" label={t("Permissions of {name}", { name: entry.name })} onClick={() => openPermissions(files, [entry])} /> : null}
+        <IconAction id={`files-entry-${files.id}-${index}-delete`} icon="trash" label={t("Delete {name}", { name: entry.name })} onClick={() => confirmDelete(files, [entry])} onContextMenu={context} />
       </Row>
     </Pressable>
   );
@@ -600,19 +600,19 @@ export function Files({ files }: { files: FilesInfo }) {
         <Row gap={narrow ? 4 : 8} align="center" style={{ height: 52, padding: { left: narrow ? 8 : 16, right: narrow ? 8 : 16 }, borderColor: color.line, borderWidth: { bottom: 1 } }}>
           {/* Rows dropped on the up button move into the parent folder. */}
           <Row {...(files.path === "/" ? {} : dropProps(files, "..", up))} style={{ radius: radius.control, borderWidth: 1, borderColor: "transparent", ...(state.dropOver === ".." ? dropHighlight : {}) }}>
-            <IconAction icon="up" label={t("Up one folder")} onClick={() => navigateRemote(files, up)} />
+            <IconAction id={`files-${files.id}-up`} icon="up" label={t("Up one folder")} onClick={() => navigateRemote(files, up)} />
           </Row>
           <PathBar files={files} />
-          <IconAction icon="refresh" label={t("Refresh")} onClick={() => browse(files, files.path)} />
+          <IconAction id={`files-${files.id}-refresh`} icon="refresh" label={t("Refresh")} onClick={() => browse(files, files.path)} />
           <BookmarksButton files={files} />
-          <IconAction icon="search" label={t("Filter")} color={state.filter !== undefined ? color.accent : undefined} onClick={() => toggleFilter(files)} />
-          <IconAction icon="folderSearch" label={t("Find files…")} onClick={() => openSearch(files)} />
-          {tight ? <IconAction icon="folderPlus" label={t("New folder")} onClick={() => openPrompt(files, "folder")} /> : <Action icon="folderPlus" label={t("New folder")} onClick={() => openPrompt(files, "folder")} />}
-          {tight ? <IconAction icon="upload" label={t("Upload")} color={color.accent} onClick={() => pickUpload(files)} /> : <Action tone="primary" icon="upload" label={t("Upload")} onClick={() => pickUpload(files)} />}
-          {narrow || ANDROID ? null : <IconAction icon="monitor" label={localOpen ? t("Hide local files") : t("Show local files")} color={localOpen ? color.accent : undefined} onClick={() => toggleLocalPane(files)} />}
+          <IconAction id={`files-${files.id}-filter`} icon="search" label={t("Filter")} color={state.filter !== undefined ? color.accent : undefined} onClick={() => toggleFilter(files)} />
+          <IconAction id={`files-${files.id}-find`} icon="folderSearch" label={t("Find files…")} onClick={() => openSearch(files)} />
+          {tight ? <IconAction id={`files-${files.id}-folder`} icon="folderPlus" label={t("New folder")} onClick={() => openPrompt(files, "folder")} /> : <Action icon="folderPlus" label={t("New folder")} onClick={() => openPrompt(files, "folder")} />}
+          {tight ? <IconAction id={`files-${files.id}-upload`} icon="upload" label={t("Upload")} color={color.accent} onClick={() => pickUpload(files)} /> : <Action tone="primary" icon="upload" label={t("Upload")} onClick={() => pickUpload(files)} />}
+          {narrow || ANDROID ? null : <IconAction id={`files-${files.id}-local`} icon="monitor" label={localOpen ? t("Hide local files") : t("Show local files")} color={localOpen ? color.accent : undefined} onClick={() => toggleLocalPane(files)} />}
           {/* The transfers panel toggles from here, even with none yet. */}
-          {narrow ? null : <IconAction icon={transfersShown(files) ? "panelClose" : "panelOpen"} label={transfersShown(files) ? t("Hide transfers") : t("Show transfers")} color={transfersShown(files) ? color.accent : undefined} onClick={() => toggleTransfers(files)} />}
-          <IconAction icon="terminal" label={files.logOpen ? t("Hide the log") : t("Show the log")} color={files.logOpen ? color.accent : undefined} onClick={() => toggleLog(files)} />
+          {narrow ? null : <IconAction id={`files-${files.id}-transfers`} icon={transfersShown(files) ? "panelClose" : "panelOpen"} label={transfersShown(files) ? t("Hide transfers") : t("Show transfers")} color={transfersShown(files) ? color.accent : undefined} onClick={() => toggleTransfers(files)} />}
+          <IconAction id={`files-${files.id}-log`} icon="terminal" label={files.logOpen ? t("Hide the log") : t("Show the log")} color={files.logOpen ? color.accent : undefined} onClick={() => toggleLog(files)} />
         </Row>
         {state.filter !== undefined ? (
           <Row gap={8} align="center" style={{ padding: { left: 16, right: 16, top: 8, bottom: 8 }, borderColor: color.line, borderWidth: { bottom: 1 } }}>
@@ -626,7 +626,7 @@ export function Files({ files }: { files: FilesInfo }) {
               onEscape={() => toggleFilter(files)}
               style={{ flex: 1, height: 30 }}
             />
-            <IconAction icon="x" label={t("Close the filter")} onClick={() => toggleFilter(files)} />
+            <IconAction id={`files-filter-${files.id}-close`} icon="x" label={t("Close the filter")} onClick={() => toggleFilter(files)} />
           </Row>
         ) : null}
         <Row gap={12} style={{ padding: { left: 30, right: narrow || localOpen ? 14 : ACTIONS_WIDTH + 12, top: 10, bottom: 6 } }}>
@@ -746,12 +746,12 @@ function Transfers({ files, narrow }: { files: FilesInfo; narrow: boolean }) {
       <Row align="center" gap={2} style={{ shrink: 0 }}>
         <Text size={13} weight={650} color={color.text} style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{t("Transfers")}</Text>
         {files.paused
-          ? <IconAction icon="play" size={26} color={color.accent} label={t("Resume the queue")} onClick={() => pauseTransfers(files, false)} />
-          : <IconAction icon="pause" size={26} label={t("Pause the queue")} onClick={() => pauseTransfers(files, true)} />}
-        {files.transfers.some(isFailed) ? <IconAction icon="refresh" size={26} label={t("Retry failed")} onClick={() => retryFailed(files)} /> : null}
-        {files.transfers.some(transfer => !isActive(transfer)) ? <IconAction icon="check" size={26} label={t("Clear all finished and failed")} onClick={() => clearTransfers(files, FINISHED)} /> : null}
-        {files.transfers.some(isActive) ? <IconAction icon="trash" size={26} label={t("Cancel all")} onClick={() => cancelAll(files)} /> : null}
-        <IconAction id="transfers-panel-hide" icon="x" size={26} label={t("Hide transfers")} onClick={() => toggleTransfers(files)} />
+          ? <IconAction id={`transfers-${files.id}-resume`} icon="play" size={26} color={color.accent} label={t("Resume the queue")} onClick={() => pauseTransfers(files, false)} />
+          : <IconAction id={`transfers-${files.id}-pause`} icon="pause" size={26} label={t("Pause the queue")} onClick={() => pauseTransfers(files, true)} />}
+        {files.transfers.some(isFailed) ? <IconAction id={`transfers-${files.id}-retry`} icon="refresh" size={26} label={t("Retry failed")} onClick={() => retryFailed(files)} /> : null}
+        {files.transfers.some(transfer => !isActive(transfer)) ? <IconAction id={`transfers-${files.id}-clear`} icon="check" size={26} label={t("Clear all finished and failed")} onClick={() => clearTransfers(files, FINISHED)} /> : null}
+        {files.transfers.some(isActive) ? <IconAction id={`transfers-${files.id}-cancel`} icon="trash" size={26} label={t("Cancel all")} onClick={() => cancelAll(files)} /> : null}
+        <IconAction id={`transfers-${files.id}-hide`} icon="x" size={26} label={t("Hide transfers")} onClick={() => toggleTransfers(files)} />
       </Row>
       {files.transfers.length ? (
         <Row gap={2} style={{ shrink: 0, padding: { top: 8, bottom: 4 } }}>

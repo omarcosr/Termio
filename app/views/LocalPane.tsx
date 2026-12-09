@@ -248,9 +248,9 @@ export function LocalPane({ files }: { files: FilesInfo }) {
       <Row gap={6} align="center" style={{ height: 52, shrink: 0, padding: { left: 12, right: 12 }, borderColor: color.line, borderWidth: { bottom: 1 } }}>
         {/* Remote rows dropped on Up download into the parent folder; the list of drives takes none. */}
         <Row {...(parent === state.path || parent === "" ? {} : dropProps(files, "..", parent))} style={{ radius: radius.control, borderWidth: 1, borderColor: "transparent", ...(state.dropOver === ".." ? dropHighlight : {}) }}>
-          <IconAction icon="up" label={t("Up one local folder")} onClick={() => goUp(files)} />
+          <IconAction id={`local-${files.id}-up`} icon="up" label={t("Up one local folder")} onClick={() => goUp(files)} />
         </Row>
-        {WINDOWS_PATHS ? <IconAction icon="hardDrive" label={t("Drives")} color={state.path === "" ? color.accent : undefined} onClick={() => void navigateLocal(files, "")} /> : null}
+        {WINDOWS_PATHS ? <IconAction id={`local-${files.id}-drives`} icon="hardDrive" label={t("Drives")} color={state.path === "" ? color.accent : undefined} onClick={() => void navigateLocal(files, "")} /> : null}
         <Row flex={1} style={{ position: "relative", minWidth: 0, height: 32 }}>
           <TextField
             id={localFieldId(files)}
@@ -263,10 +263,10 @@ export function LocalPane({ files }: { files: FilesInfo }) {
           />
           <HistoryList id={localHistoryId(files)} folders={localHistory(files)} pick={state.pick} onGo={path => goLocal(files, path)} onForget={path => void forgetFolder("local", path)} />
         </Row>
-        <IconAction icon="refresh" label={t("Refresh local files")} onClick={() => relistLocal(files)} />
-        <IconAction icon="eye" label={state.hideHidden ? t("Show hidden files") : t("Hide hidden files")} color={state.hideHidden ? undefined : color.accent} onClick={() => toggleLocalHidden(files)} />
-        <IconAction icon="compare" label={state.compare ? t("Stop comparing folders") : t("Compare folders")} color={state.compare ? color.accent : undefined} onClick={() => toggleCompare(files)} />
-        <IconAction icon="link" label={state.sync ? t("Stop synchronized browsing") : t("Synchronized browsing")} color={state.sync ? color.accent : undefined} onClick={() => toggleSync(files)} />
+        <IconAction id={`local-${files.id}-refresh`} icon="refresh" label={t("Refresh local files")} onClick={() => relistLocal(files)} />
+        <IconAction id={`local-${files.id}-hidden`} icon="eye" label={state.hideHidden ? t("Show hidden files") : t("Hide hidden files")} color={state.hideHidden ? undefined : color.accent} onClick={() => toggleLocalHidden(files)} />
+        <IconAction id={`local-${files.id}-compare`} icon="compare" label={state.compare ? t("Stop comparing folders") : t("Compare folders")} color={state.compare ? color.accent : undefined} onClick={() => toggleCompare(files)} />
+        <IconAction id={`local-${files.id}-sync`} icon="link" label={state.sync ? t("Stop synchronized browsing") : t("Synchronized browsing")} color={state.sync ? color.accent : undefined} onClick={() => toggleSync(files)} />
       </Row>
       <Row gap={10} style={{ shrink: 0, padding: { left: 41, right: 16, top: 10, bottom: 6 } }}>
         <SortHeader state={state} column="name" label={t("Name")} style={{ flex: 1 }} />

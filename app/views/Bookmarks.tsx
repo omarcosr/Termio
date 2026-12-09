@@ -98,7 +98,7 @@ export function BookmarksButton({ files }: { files: FilesInfo }) {
   const marked = hostBookmarks(files.host).includes(files.path);
   return (
     <>
-      <IconAction icon="bookmark" label={t("Bookmarks")} color={marked ? color.accent : undefined} onClick={() => openBookmarks(files)} />
+      <IconAction id={`files-${files.id}-bookmarks`} icon="bookmark" label={t("Bookmarks")} color={marked ? color.accent : undefined} onClick={() => openBookmarks(files)} />
       <BookmarksDialog files={files} />
     </>
   );
