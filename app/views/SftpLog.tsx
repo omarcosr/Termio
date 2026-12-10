@@ -65,7 +65,7 @@ export function SftpLog({ files, narrow }: { files: FilesInfo; narrow: boolean }
   return (
     <Column style={{ height: narrow ? 160 : 200, shrink: 0, overflow: "hidden", background: color.panel, borderColor: color.line, borderWidth: { top: 1 } }}>
       <Row align="center" gap={2} style={{ shrink: 0, height: 36, padding: { left: narrow ? 12 : 16, right: 8 } }}>
-        <Text size={13} weight={650} color={color.text} style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{t("Protocol log")}</Text>
+        <Text size={13} weight={650} color={color.text} style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{t("Protocol log")}</Text>
         {lines.length ? <IconAction icon="copy" size={26} label={t("Copy the log")} onClick={() => copyLog(files)} /> : null}
         {lines.length ? <IconAction icon="trash" size={26} label={t("Clear the log")} onClick={() => clearLog(files)} /> : null}
         <IconAction id="log-panel-hide" icon="x" size={26} label={t("Hide the log")} onClick={() => toggleLog(files)} />

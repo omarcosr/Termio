@@ -661,7 +661,7 @@ struct Listed {
 /// job drops it, so the server is not left holding the handle.
 struct OpenDir {
     raw: Arc<russh_sftp::client::RawSftpSession>,
-    handle: Option<String>,
+    handle: Option<russh_sftp::protocol::SftpHandle>,
 }
 
 impl OpenDir {
@@ -735,7 +735,7 @@ impl Sftp {
         let open = OpenDir { raw: raw.clone(), handle: Some(handle.clone()) };
         let mut files = Vec::new();
         let ended = loop {
-            match raw.readdir(handle.as_str()).await {
+            match raw.readdir(&handle).await {
                 Ok(name) => files.extend(name.files.into_iter().map(|file| Listed { name: file.filename, long_name: file.longname, attrs: file.attrs })),
                 Err(Error::Status(status)) if status.status_code == russh_sftp::protocol::StatusCode::Eof => break Ok(()),
                 Err(error) => break Err(error.to_string()),
@@ -1275,16 +1275,25 @@ mod tests {
 
     /// Like `serve_files`, with the server itself, to look at what it saw.
     async fn serve_echo(sftp_limit: Option<usize>) -> (u16, Echo) {
-        let echo = Echo { sizes: Arc::default(), shells: Arc::default(), channels: Arc::default(), files: Arc::default(), agent: false, agents: Arc::default(), sftp_limit, sftp_started: 0, execs: Arc::default(), open: Arc::default(), stall: Arc::default() };
+        let echo = new_echo(sftp_limit);
         let (port, _) = listen(echo.clone()).await;
         (port, echo)
     }
 
+    fn new_echo(sftp_limit: Option<usize>) -> Echo {
+        Echo { sizes: Arc::default(), shells: Arc::default(), channels: Arc::default(), files: Arc::default(), agent: false, agents: Arc::default(), sftp_limit, sftp_started: 0, execs: Arc::default(), open: Arc::default(), stall: Arc::default() }
+    }
+
     /// Runs `server` on a free port: the port and the host key's fingerprint.
-    async fn listen(mut echo: Echo) -> (u16, String) {
+    async fn listen(echo: Echo) -> (u16, String) {
+        listen_offering(echo, Preferred::default()).await
+    }
+
+    /// Like `listen`, with the server offering only the algorithms in `preferred`.
+    async fn listen_offering(mut echo: Echo, preferred: Preferred) -> (u16, String) {
         let key = crate::keys::load(&crate::keys::generate_ed25519("server").unwrap().0, None).unwrap();
         let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-        let config = Arc::new(server::Config { keys: vec![key], ..Default::default() });
+        let config = Arc::new(server::Config { keys: vec![key], preferred, ..Default::default() });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {

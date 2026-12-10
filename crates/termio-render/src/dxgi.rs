@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISwapChain1,
 };
-use windows::core::{HRESULT, IUnknown, IUnknown_Vtbl, Interface, interface};
+use windows::core::{HRESULT, IUnknown, Interface, interface};
 
 /// `windows.ui.xaml.media.dxinterop.h`'s panel interface, which Tarve's surface handle implements.
 #[interface("F92F19D2-3ADE-45A6-A20C-F6F1EA90554B")]

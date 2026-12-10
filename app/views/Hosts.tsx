@@ -17,13 +17,13 @@ import { AgentCard } from "./AgentCard";
 import { AuditCard, AuditChip } from "./Audit";
 import { copyText, openMenu, type MenuEntry } from "./Files";
 import { Glyph } from "../ui/icons";
-import { ANDROID, Action, compact, Dialog, dialogWidth, Field, gutter, Hint, IconAction, Label, Segments, TextField, mono, relativeTime, touch } from "../ui/kit";
+import { ANDROID, Action, compact, Dialog, dialogWidth, Field, gutter, Hint, IconAction, Label, Segments, TextField, TextLine, mono, relativeTime, touch } from "../ui/kit";
 import { color, labels, radius } from "../ui/tokens";
 import { compareNames, t } from "../i18n";
 
 let quick = "";
-/** Whether the title bar has room for the quick-connect field; the hosts page shows it otherwise. */
-export const quickBar = { shown: false };
+/** Whether the title bar has room for the quick-connect field (the hosts page shows it otherwise); undefined until measured. */
+export const quickBar: { shown: boolean | undefined } = { shown: undefined };
 
 export function address(host: HostData): string {
   const user = host.user ? `${host.user}@` : "";
@@ -74,7 +74,7 @@ export function QuickConnect({ bar = false }: { bar?: boolean }) {
 }
 
 /** `ssh` as typed in a terminal, through the jump host when there is one. */
-function sshCommand(host: HostData): string {
+export function sshCommand(host: HostData): string {
   const jump = host.jump ? ui.hosts.find(other => other.id === host.jump)?.data : undefined;
   const parts = ["ssh"];
   if (jump) parts.push("-J", address(jump));
@@ -161,16 +161,16 @@ function HostRow({ host }: { host: VaultRecord<HostData> }) {
     >
       <Row style={{ width: 8, height: 8, radius: 4, background: labels[data.color ?? "slate"] ?? labels.slate }} />
       <Column flex={1} gap={2} style={{ minWidth: 0 }}>
-        <Text size={13.5} weight={600} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{data.name}</Text>
-        <Row gap={8} align="center" style={{ minWidth: 0, overflow: "hidden" }}>
-          <Text size={12} color={color.muted} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", shrink: 1, minWidth: 0 }}>{address(data)}</Text>
+        <Text size={13.5} weight={600} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{data.name}</Text>
+        <TextLine height={18} size={12} gap={8} style={{ minWidth: 0, overflow: "hidden" }}>
+          <Text size={12} color={color.muted} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", shrink: 1, minWidth: 0 }}>{address(data)}</Text>
           {jump && !narrow ? (
-            <Row gap={4} align="center" style={{ shrink: 0 }}>
-              <Glyph name="route" size={12} color={color.faint} />
-              <Text size={11.5} color={color.faint} style={{ whiteSpace: "nowrap" }}>{t("via {jump}", { jump })}</Text>
-            </Row>
+            <TextLine height={18} size={12} gap={4} style={{ shrink: 0 }}>
+              <Glyph name="route" size={12} color={color.faint} style={{ alignSelf: "center" }} />
+              <Text size={12} color={color.faint} style={{ whiteSpace: "nowrap" }}>{t("via {jump}", { jump })}</Text>
+            </TextLine>
           ) : null}
-        </Row>
+        </TextLine>
       </Column>
       <Row gap={6} align="center">
         {audit ? <AuditChip hostId={host.id} /> : null}
@@ -273,7 +273,7 @@ function ImportHosts() {
         <Row gap={10} align="center">
           <Segments value={importSource} options={sources()} onChange={value => { void scan(value); }} />
         </Row>
-        {importScan ? <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{importScan.path}</Text> : null}
+        {importScan ? <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{importScan.path}</Text> : null}
         {hosts.length === 0 ? (
           <Text size={13} color={color.muted} style={{ lineHeight: 1.45 }}>{emptyText()}</Text>
         ) : (
@@ -307,10 +307,10 @@ function ImportHosts() {
                       </Row>
                       <Column flex={1} gap={2} style={{ minWidth: 0 }}>
                         <Row gap={8} align="center">
-                          <Text size={13} weight={600} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{host.name}</Text>
+                          <Text size={13} weight={600} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{host.name}</Text>
                           {host.group ? <Text size={11} color={color.faint}>{host.group}</Text> : null}
                         </Row>
-                        <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{reach(host)}</Text>
+                        <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{reach(host)}</Text>
                       </Column>
                       {host.exists ? <Text size={11} color={color.warn}>{t("already saved")}</Text> : null}
                       {host.hasPassword ? <Glyph name="lock" size={13} color={color.faint} /> : null}
@@ -558,7 +558,7 @@ export function Hosts() {
             </Row>
           </Row>
           {/* The title bar holds it when it has room: never on a phone, nor beside many tabs. */}
-          {quickBar.shown ? null : <Row style={{ minWidth: 0 }}><QuickConnect /></Row>}
+          {quickBar.shown === false ? <Row style={{ minWidth: 0 }}><QuickConnect /></Row> : null}
           <Row style={{ minWidth: 0 }}><HostFilter /></Row>
           {ui.hosts.length > 0 ? (
             <Row gap={10} align="center">

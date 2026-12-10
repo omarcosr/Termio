@@ -5,7 +5,7 @@ import { folderHistory, forgetFolder, frequentFolders } from "../state/folderHis
 import { HistoryList, nextPick, pressedInside } from "./FolderHistory";
 import { differences, dismissSyncBlock, downloadInto, joinLocal, localDrag, localParent, localState, moveAlone, navigateLocal, noteArrivals, relistLocal, resolveLocal, syncBlock, toggleCompare, toggleLocalHidden, toggleSync, WINDOWS_PATHS, type Difference, type LocalState, type SortKey } from "../state/local";
 import { Glyph } from "../ui/icons";
-import { Action, Dialog, Hint, IconAction, TextField, dialogWidth, mono } from "../ui/kit";
+import { Action, Dialog, Hint, IconAction, TextField, TextLine, dialogWidth, mono } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
 import { compareNames, plural, t } from "../i18n";
 import { copyText, draggedEntries, dropHighlight, heldModifiers, openMenu, size, when, type MenuEntry } from "./Files";
@@ -147,12 +147,14 @@ function LocalRow({ files, entry, index, difference }: { files: FilesInfo; entry
       onDragEnd={() => { localDrag.current = undefined; state.dropOver = undefined; refresh(); }}
       {...(entry.directory ? dropProps(files, entry.name, joinLocal(state.path, entry.name)) : {})}
       control={{ role: "option", label: entry.name, selected: isSelected }}
-      style={{ direction: "row", align: "center", gap: 10, height: 36, padding: { left: 12, right: 12 }, radius: radius.control, borderWidth: 1, borderColor: "transparent", background: isSelected ? color.raised : "transparent", hover: { background: color.raised }, ...(isSelected ? {} : differenceStyle(difference)), ...(state.dropOver === entry.name ? dropHighlight : {}) }}
+      style={{ direction: "row", align: "center", height: 36, padding: { left: 12, right: 12 }, radius: radius.control, borderWidth: 1, borderColor: "transparent", background: isSelected ? color.raised : "transparent", hover: { background: color.raised }, ...(isSelected ? {} : differenceStyle(difference)), ...(state.dropOver === entry.name ? dropHighlight : {}) }}
     >
-      <Glyph name={drive ? "hardDrive" : entry.directory ? "folder" : "file"} size={15} color={entry.directory ? color.accent : color.muted} />
-      <Text size={13} color={color.text} style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", opacity: entry.name.startsWith(".") ? 0.7 : 1 }}>{entry.name}</Text>
-      <Text size={12} color={color.faint} style={{ ...mono, width: 72, shrink: 0, textAlign: "end" }}>{entry.directory ? "" : size(entry.size)}</Text>
-      <Text size={12} color={color.faint} style={{ width: 120, shrink: 0, textAlign: "end" }}>{when(entry.modified)}</Text>
+      <TextLine flex={1} height={36} size={13} gap={10} style={{ minWidth: 0 }}>
+        <Glyph name={drive ? "hardDrive" : entry.directory ? "folder" : "file"} size={15} color={entry.directory ? color.accent : color.muted} style={{ alignSelf: "center" }} />
+        <Text size={13} color={color.text} style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", opacity: entry.name.startsWith(".") ? 0.7 : 1 }}>{entry.name}</Text>
+        <Text size={12} color={color.faint} style={{ ...mono, width: 72, shrink: 0, textAlign: "end" }}>{entry.directory ? "" : size(entry.size)}</Text>
+        <Text size={12} color={color.faint} style={{ width: 120, shrink: 0, textAlign: "end" }}>{when(entry.modified)}</Text>
+      </TextLine>
     </Pressable>
   );
 }
@@ -291,7 +293,7 @@ export function LocalPane({ files }: { files: FilesInfo }) {
         </Scroll>
       </Pressable>
       <Row align="center" gap={10} style={{ height: 28, shrink: 0, padding: { left: 16, right: 16 }, borderColor: color.line, borderWidth: { top: 1 } }}>
-        <Text size={11.5} color={color.faint} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{status}</Text>
+        <Text size={11.5} color={color.faint} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{status}</Text>
         {marks ? <Legend difference="lonely" label={t("Only here")} /> : null}
         {marks ? <Legend difference="size" label={t("Other size")} /> : null}
         {marks ? <Legend difference="newer" label={t("Newer")} /> : null}

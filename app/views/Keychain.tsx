@@ -84,10 +84,10 @@ export function Keychain() {
               </Row>
               <Column flex={1} gap={3} style={{ minWidth: 0 }}>
                 <Row gap={8} align="center">
-                  <Text size={13.5} weight={600} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", shrink: 1, minWidth: 0 }}>{key.data.name}</Text>
+                  <Text size={13.5} weight={600} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", shrink: 1, minWidth: 0 }}>{key.data.name}</Text>
                   <Text size={11.5} color={color.faint} style={{ whiteSpace: "nowrap", shrink: 0 }}>{key.data.algorithm}</Text>
                 </Row>
-                <Text size={12} color={color.muted} style={{ ...mono, userSelect: "text", whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{key.data.fingerprint}</Text>
+                <Text size={12} color={color.muted} style={{ ...mono, userSelect: "text", whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{key.data.fingerprint}</Text>
               </Column>
               {compact()
                 ? <IconAction id={`key-${key.id}-copy`} icon="copy" label={t("Copy public key")} onClick={() => copy(key.data.public, t("Public key"))} />
@@ -115,8 +115,8 @@ export function KnownHosts() {
             <Row key={known.id} gap={compact() ? 10 : 14} align="center" style={{ padding: { left: 10, right: 6, top: 8, bottom: 8 }, radius: radius.control, hover: { background: color.raised } }}>
               <Glyph name="shield" size={15} color={color.ok} />
               <Column flex={1} gap={2} style={{ minWidth: 0 }}>
-                <Text size={13} weight={600} color={color.text} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{known.data.port === 22 ? known.data.host : `${known.data.host}:${known.data.port}`}</Text>
-                <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{`${known.data.algorithm}  ${known.data.fingerprint}`}</Text>
+                <Text size={13} weight={600} color={color.text} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{known.data.port === 22 ? known.data.host : `${known.data.host}:${known.data.port}`}</Text>
+                <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{`${known.data.algorithm}  ${known.data.fingerprint}`}</Text>
               </Column>
               {compact() ? null : <Text size={11.5} color={color.faint}>{relativeTime(known.updated)}</Text>}
               <IconAction id={`known-${known.id}-forget`} icon="trash" label={t("Forget this key")} onClick={() => removeRecord(known.id)} />

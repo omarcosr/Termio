@@ -37,6 +37,33 @@ export function Label({ children }: { children: string }) {
   return <Text size={12} weight={600} color={color.muted}>{children}</Text>;
 }
 
+/**
+ * A line of text in the UI font and in `mono` together. Each font puts its baseline at another
+ * height in its box, so centred mono text sits about a pixel and a half above UI text. Here texts
+ * share a baseline, set by an invisible UI-font strut as tall as the line: where a centred UI text
+ * of `size` has it, so this line also matches lone UI text around it. Children that are not text
+ * need `alignSelf: "center"`.
+ */
+export function TextLine(props: { height: number; gap?: number; size?: number; flex?: number | string; style?: Style; children: unknown }) {
+  const gap = props.gap ?? 0;
+  const size = props.size ?? 11.5;
+  return (
+    <Row flex={props.flex} gap={gap} align="baseline" style={{ height: props.height, ...props.style }}>
+      {/* Not zero wide: layout leaves a zero-wide item's negative margin out of the row's own width. */}
+      <Text size={size} style={{ width: 1, shrink: 0, lineHeight: props.height / size, margin: { right: -1 - gap } }}>{"\u200b"}</Text>
+      {props.children as never}
+    </Row>
+  );
+}
+
+/**
+ * First child of a wrapping row whose fixed height hides its second line: with this empty item
+ * first, even the first real item wraps away whole when it does not fit, instead of being cut.
+ */
+export function DropLead({ height = 22 }: { height?: number }) {
+  return <Row style={{ width: 0, height, shrink: 0 }} />;
+}
+
 export function Hint({ children, tone = "muted" }: { children: string; tone?: "muted" | "danger" }) {
   return <Text size={12} color={tone === "danger" ? color.danger : color.faint}>{children}</Text>;
 }
@@ -113,7 +140,6 @@ export function Action(props: { label: string; onClick: () => void; tone?: Tone;
         radius: radius.control,
         direction: "row",
         align: "center",
-        gap: 8,
         cursor: props.disabled || props.busy ? "default" : "pointer",
         opacity: props.disabled ? 0.45 : 1,
         transition: { all: { duration: 120, easing: "easeOut" } },
@@ -121,9 +147,11 @@ export function Action(props: { label: string; onClick: () => void; tone?: Tone;
         ...tone,
       }}
     >
-      {props.busy ? <Row style={{ width: 15, height: 15, spin: 800 }}><Glyph name="loader" size={15} color={ink} strokeWidth={2.25} /></Row> : props.icon ? <Glyph name={props.icon} size={15} color={ink} /> : null}
-      <Text size={13} weight={600} color={ink} style={{ whiteSpace: "nowrap" }}>{props.label}</Text>
-      {props.shortcut ? <Text size={11} color={props.tone === "primary" ? color.accentInk : color.faint} style={mono}>{props.shortcut}</Text> : null}
+      <TextLine height={34} size={13} gap={8}>
+        {props.busy ? <Row style={{ width: 15, height: 15, spin: 800, alignSelf: "center" }}><Glyph name="loader" size={15} color={ink} strokeWidth={2.25} /></Row> : props.icon ? <Glyph name={props.icon} size={15} color={ink} style={{ alignSelf: "center" }} /> : null}
+        <Text size={13} weight={600} color={ink} style={{ whiteSpace: "nowrap" }}>{props.label}</Text>
+        {props.shortcut ? <Text size={11} color={props.tone === "primary" ? color.accentInk : color.faint} style={mono}>{props.shortcut}</Text> : null}
+      </TextLine>
     </Pressable>
   );
 }
@@ -166,10 +194,11 @@ export function Dialog(props: Parameters<typeof Modal>[0]) {
 }
 
 /** A tooltip over something that only informs: tarve wraps such a trigger in a Pressable, which shows the hand cursor. */
-export function InfoTip(props: { id: string; trigger: VNode; content: string; side?: Parameters<typeof Tooltip>[0]["side"] }) {
+export function InfoTip(props: { id: string; trigger: VNode; content: string; side?: Parameters<typeof Tooltip>[0]["side"]; style?: Style }) {
   return (
     <Tooltip
       id={props.id}
+      style={props.style}
       side={props.side ?? "top"}
       content={props.content}
       trigger={<Pressable focusable={false} control={{ role: "button", label: props.content }} style={{ cursor: "default", background: "#00000000" }}>{props.trigger}</Pressable>}
@@ -190,6 +219,7 @@ export function Segments<T extends string>(props: { value: T; options: readonly 
             focusable
             style={{
               height: 26,
+              shrink: 0,
               padding: { left: 10, right: 10 },
               radius: radius.control - 2,
               align: "center",
@@ -200,7 +230,7 @@ export function Segments<T extends string>(props: { value: T; options: readonly 
               active: active ? undefined : { background: color.lineStrong },
             }}
           >
-            <Text size={12} weight={600} color={active ? color.text : color.muted}>{option.label}</Text>
+            <Text size={12} weight={600} color={active ? color.text : color.muted} style={{ whiteSpace: "nowrap" }}>{option.label}</Text>
           </Pressable>
         );
       })}

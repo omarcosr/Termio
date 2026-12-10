@@ -40,11 +40,11 @@ fn link_attrs(target: &str) -> FileAttributes {
 
 struct SftpServer {
     files: Arc<Mutex<MemoryFs>>,
-    handles: std::collections::HashMap<String, (String, bool)>,
+    handles: std::collections::HashMap<SftpHandle, (String, bool)>,
     next: u32,
 }
 
-use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle as SftpHandle, Name, OpenFlags, Status, StatusCode, Version};
+use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode, Version};
 
 fn ok(id: u32) -> Status {
     Status { id, status_code: StatusCode::Ok, error_message: "ok".into(), language_tag: "en".into() }
@@ -76,7 +76,7 @@ impl russh_sftp::server::Handler for SftpServer {
         Ok(Name { id, files: vec![File::dummy(path)] })
     }
 
-    async fn opendir(&mut self, id: u32, path: String) -> Result<SftpHandle, Self::Error> {
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         let mut fs = self.files.lock().unwrap();
         let path = fs.follow(path);
         if !fs.dirs.contains(&path) {
@@ -89,12 +89,12 @@ impl russh_sftp::server::Handler for SftpServer {
         fs.open_dirs += 1;
         drop(fs);
         self.next += 1;
-        let handle = format!("d{}", self.next);
+        let handle = SftpHandle::from(format!("d{}", self.next));
         self.handles.insert(handle.clone(), (path, false));
-        Ok(SftpHandle { id, handle })
+        Ok(Handle { id, handle })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
         let (path, listed) = self.handles.get_mut(&handle).ok_or(StatusCode::Failure)?;
         if *listed {
             return Err(StatusCode::Eof);
@@ -120,7 +120,7 @@ impl russh_sftp::server::Handler for SftpServer {
         Ok(Name { id, files })
     }
 
-    async fn open(&mut self, id: u32, filename: String, flags: OpenFlags, _: FileAttributes) -> Result<SftpHandle, Self::Error> {
+    async fn open(&mut self, id: u32, filename: String, flags: OpenFlags, _: FileAttributes) -> Result<Handle, Self::Error> {
         let mut fs = self.files.lock().unwrap();
         if fs.fail_next_open.as_deref() == Some(filename.as_str()) {
             fs.fail_next_open = None;
@@ -135,12 +135,12 @@ impl russh_sftp::server::Handler for SftpServer {
             return Err(StatusCode::NoSuchFile);
         }
         self.next += 1;
-        let handle = format!("f{}", self.next);
+        let handle = SftpHandle::from(format!("f{}", self.next));
         self.handles.insert(handle.clone(), (filename, false));
-        Ok(SftpHandle { id, handle })
+        Ok(Handle { id, handle })
     }
 
-    async fn read(&mut self, id: u32, handle: String, offset: u64, len: u32) -> Result<Data, Self::Error> {
+    async fn read(&mut self, id: u32, handle: SftpHandle, offset: u64, len: u32) -> Result<Data, Self::Error> {
         let (path, _) = self.handles.get(&handle).ok_or(StatusCode::Failure)?;
         let fs = self.files.lock().unwrap();
         let data = fs.files.get(path).ok_or(StatusCode::NoSuchFile)?;
@@ -151,7 +151,7 @@ impl russh_sftp::server::Handler for SftpServer {
         Ok(Data { id, data: data[start..(start + len as usize).min(data.len())].to_vec() })
     }
 
-    async fn write(&mut self, id: u32, handle: String, offset: u64, data: Vec<u8>) -> Result<Status, Self::Error> {
+    async fn write(&mut self, id: u32, handle: SftpHandle, offset: u64, data: Vec<u8>) -> Result<Status, Self::Error> {
         let (path, _) = self.handles.get(&handle).ok_or(StatusCode::Failure)?;
         let mut fs = self.files.lock().unwrap();
         let file = fs.files.get_mut(path).ok_or(StatusCode::NoSuchFile)?;
@@ -163,8 +163,8 @@ impl russh_sftp::server::Handler for SftpServer {
         Ok(ok(id))
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        if self.handles.remove(&handle).is_some() && handle.starts_with('d') {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        if self.handles.remove(&handle).is_some() && handle.as_bytes().starts_with(b"d") {
             self.files.lock().unwrap().open_dirs -= 1;
         }
         Ok(ok(id))
@@ -198,7 +198,7 @@ impl russh_sftp::server::Handler for SftpServer {
         Ok(ok(id))
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
         let path = self.handles.get(&handle).ok_or(StatusCode::Failure)?.0.clone();
         self.stat(id, path).await
     }
@@ -883,6 +883,19 @@ fn without_sftp_or_a_shell_the_monitor_says_why_once_and_types_nothing() {
     assert!(execs[0].0.contains("/proc/stat"), "the script is the command, which a server that is not a shell refuses: {}", execs[0].0);
     assert!(execs[0].1.is_empty(), "nothing is sent as input to it");
     wait_for("the refused channels to close", || echo.open.lock().unwrap().len() == 1);
+}
+
+/// Each server accepts a single key exchange: the post-quantum ones OpenSSH 9.9+ and 8.5+ offer,
+/// and plain curve25519 for servers that have neither.
+#[test]
+fn the_key_exchange_is_post_quantum_when_the_server_has_it_and_curve25519_otherwise() {
+    for kex in [russh::kex::MLKEM768X25519_SHA256, russh::kex::SNTRUP761X25519_SHA512_OPENSSH, russh::kex::CURVE25519] {
+        let preferred = Preferred { kex: Cow::Owned(vec![kex]), ..Preferred::default() };
+        let (port, _) = runtime().block_on(listen_offering(new_echo(None), preferred));
+        let verifier: Arc<dyn Verifier> = Arc::new(Answer { trust: true, asked: Mutex::new(Vec::new()) });
+        let connected = runtime().block_on(async { tokio::time::timeout(Duration::from_secs(10), connect(&target(port, "secret"), verifier, &Quiet)).await });
+        assert!(matches!(connected, Ok(Ok(_))), "{} was not agreed on", kex.as_ref());
+    }
 }
 
 /// Signs in with the running ssh-agent against a real server, only when one is configured:

@@ -54,8 +54,8 @@ function BookmarkRow({ files, path, index }: { files: FilesInfo; path: string; i
       >
         <Glyph name="folder" size={15} color={color.accent} />
         <Column gap={1} flex={1} style={{ minWidth: 0 }}>
-          <Text size={13} weight={600} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{name}</Text>
-          <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{path}</Text>
+          <Text size={13} weight={600} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{name}</Text>
+          <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{path}</Text>
         </Column>
       </Pressable>
       <IconAction icon="trash" label={t("Remove the bookmark {path}", { path })} onClick={() => void removeBookmark(files.host, path)} />

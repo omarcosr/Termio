@@ -17,16 +17,16 @@ termio-vault = { version = "0.1.0", path = "../termio-vault" }
 termio-sync = { version = "0.1.0", path = "../termio-sync" }
 snap = "1"
 tokio = { version = "1.54.1", features = ["sync", "rt"] }
-ureq = "3.5.1"
-xsalsa20poly1305 = "0.9"
-zeroize = "1.9.1"
+ureq = "3.6.0"
+xsalsa20poly1305 = "0.9.1"
+zeroize = "1.9.2"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 sha2 = "0.11"
 base64 = "0.23"
 unicode-width = "0.2"
 
 [target."cfg(windows)".dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
-fontdb = "0.23"
+fontdb = "0.24"

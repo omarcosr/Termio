@@ -527,9 +527,11 @@ export function Settings() {
           </Row>
           {narrow ? (
             // No room for the side list on a phone: the pages become a switch under the title.
-            <Row style={{ shrink: 0, padding: { left: gutter, right: gutter, top: 12 } }}>
-              <Segments value={page} options={PAGES()} onChange={openSettingsPage} />
-            </Row>
+            <Scroll orientation="horizontal" style={{ height: 46, shrink: 0, scrollbarWidth: "none" }}>
+              <Row style={{ alignSelf: "start", padding: { left: gutter, right: gutter, top: 12 } }}>
+                <Segments value={page} options={PAGES()} onChange={openSettingsPage} />
+              </Row>
+            </Scroll>
           ) : null}
           <Scroll flex={1} style={{ minHeight: 0 }}>
             <Column style={{ padding: { left: gutter, right: gutter, bottom: 20 } }}>

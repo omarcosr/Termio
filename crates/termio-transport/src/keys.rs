@@ -78,4 +78,23 @@ mod tests {
         assert_eq!(load(&private, None).unwrap().public_key().fingerprint(HashAlg::Sha256).to_string(), generated.fingerprint);
         assert!(inspect("not a key", None).is_err());
     }
+
+    /// `ssh-keygen -t ed25519 -N 'secret pass'`; its fingerprint is from `ssh-keygen -lf`.
+    const ENCRYPTED: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAJwdyGE/
+D4JJRSAQZiohX/AAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIOGAXD0DAbvI7cmO
+etJPxyisZ25ty49G8QYkMhUJspPaAAAAkO35NJ5bE4rnJstQv8zx1nEusP0ZpeIfOK/NAf
+Ghw8Y5r6LRfQj4WbcCoqByDWWfuPxt8cpu+qCUgnhjxgLq9oPtX1UKqRIlh5FI1tGDpmBY
+QmgpXI3z/lzmaAdwllgxF6VpUuv80zDA08nHzQdqrz7PAC2gZzRAn5PattMqb/Sj/Uicuy
+LklXMJjEHZATo5CQ==
+-----END OPENSSH PRIVATE KEY-----
+";
+
+    #[test]
+    fn an_encrypted_key_opens_with_its_passphrase() {
+        let fingerprint = "SHA256:r/Te5qmtKvEidwPL4hj1W6fj8b8m+CyrM2WLiJFMJro";
+        assert_eq!(load(ENCRYPTED, None).unwrap_err(), "the key needs its passphrase");
+        assert_eq!(load(ENCRYPTED, Some("secret pass")).unwrap().public_key().fingerprint(HashAlg::Sha256).to_string(), fingerprint);
+        assert_eq!(inspect(ENCRYPTED, Some("secret pass")).unwrap().fingerprint, fingerprint);
+    }
 }

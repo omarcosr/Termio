@@ -136,7 +136,7 @@ export function SoftKeyboard({ session }: { session: number }) {
         control={{ role: "button", label: "Paste" }}
         style={{ height: 40, shrink: 0, padding: { left: 10, right: 10 }, align: "center", justify: "center", borderColor: color.line, borderWidth: { right: 1 } }}
       >
-        <Text size={12.5} weight={600} color={color.muted}>{t("Paste")}</Text>
+        <Text size={13} weight={600} color={color.muted}>{t("Paste")}</Text>
       </Pressable>
       <Scroll orientation="horizontal" flex={1} style={{ minWidth: 0, height: 40, overflow: "hidden", scrollbarWidth: "none" }}>
         <Row gap={4} align="center" style={{ height: 40, padding: { left: 6, right: 6 } }}>

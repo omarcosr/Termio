@@ -12,7 +12,7 @@ function SnippetRow({ snippet, canRun }: { snippet: VaultRecord<SnippetData>; ca
       <Glyph name="code" size={15} color={color.accent} />
       <Column flex={1} gap={3} style={{ minWidth: 0 }}>
         <Text size={13.5} weight={600} color={color.text}>{snippet.data.name}</Text>
-        <Text size={12} color={color.muted} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{snippet.data.command.split("\n").join("  ⏎  ")}</Text>
+        <Text size={12} color={color.muted} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{snippet.data.command.split("\n").join("  ⏎  ")}</Text>
       </Column>
       {canRun ? <IconAction id={`snippet-${snippet.id}-broadcast`} icon="broadcast" label={t("Run {name} in every pane", { name: snippet.data.name })} onClick={() => broadcastSnippet(snippet.id)} /> : null}
       {canRun ? <IconAction id={`snippet-${snippet.id}-run`} icon="play" color={color.accent} label={t("Run {name}", { name: snippet.data.name })} onClick={() => runSnippet(snippet.id)} /> : null}

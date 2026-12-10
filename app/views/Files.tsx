@@ -1,7 +1,7 @@
 import { Column, Pressable, Row, Scroll, Text, clipboard, viewport, type Style } from "@tarve/core";
 import { answerConflict, browse, cancelAll, cancelTransfer, chmodEntries, clearTransfers, CONFLICT_ACTIONS, dialogs, editRemote, refresh, toast, joinPath, makeDirectory, makeFile, moveEntries, openLocalFile, parentPath, pauseTransfers, removeEntries, resumeHeld, renameEntry, retryFailed, retryTransfer, revealLocal, saveDownloads, ui, uploadEdited, uploadFiles, type ChmodScope, type ConflictAction, type FileFacts, type FilesInfo, type RemoteEntry, type Transfer } from "../state/store";
 import { Glyph, type IconId } from "../ui/icons";
-import { compact, Dialog, dialogWidth, touch, Action, ANDROID, Hint, IconAction, Label, TextField, mono } from "../ui/kit";
+import { compact, Dialog, dialogWidth, touch, Action, ANDROID, Hint, IconAction, Label, TextField, TextLine, mono } from "../ui/kit";
 import { color, radius, shadow } from "../ui/tokens";
 import { compareNames, locale, plural, t } from "../i18n";
 import { hiddenByFilters, nameHider } from "../state/filters";
@@ -349,8 +349,8 @@ function Crumbs({ files }: { files: FilesInfo }) {
   const lead = [hidden ? "…" : "", ...parts.slice(0, -1)].join(" / ");
   return (
     <Row gap={6} align="center" style={{ minWidth: 0, overflow: "hidden" }}>
-      <Text size={12.5} color={color.faint} style={{ ...mono, whiteSpace: "pre", shrink: 0 }}>{parts.length ? `${lead} /`.trimStart() : "/"}</Text>
-      {parts.length ? <Text size={12.5} weight={600} color={color.text} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", shrink: 1, minWidth: 0 }}>{parts[parts.length - 1]!}</Text> : null}
+      <Text size={12.5} color={color.faint} style={{ ...mono, whiteSpace: "pre", textOverflow: "ellipsis", overflow: "hidden", shrink: 4, minWidth: 0 }}>{parts.length ? `${lead} /`.trimStart() : "/"}</Text>
+      {parts.length ? <Text size={12.5} weight={600} color={color.text} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", shrink: 1, minWidth: 0 }}>{parts[parts.length - 1]!}</Text> : null}
     </Row>
   );
 }
@@ -425,9 +425,10 @@ function EntryRow({ files, entry, index }: { files: FilesInfo; entry: RemoteEntr
       control={{ role: "option", label: entry.name, selected }}
       style={{ direction: "row", align: "center", gap: 12, height: 36, padding: { left: 14, right: 6 }, radius: radius.control, borderWidth: 1, borderColor: "transparent", background: selected ? color.raised : "transparent", hover: { background: color.raised }, ...(selected ? {} : differenceStyle(differences(files)?.remote.get(entry.name))), ...(over ? dropHighlight : {}) }}
     >
-      <Glyph name={entry.directory ? "folder" : "file"} size={15} color={entry.directory ? color.accent : color.muted} />
+      <TextLine flex={1} height={36} size={13} gap={12} style={{ minWidth: 0 }}>
+      <Glyph name={entry.directory ? "folder" : "file"} size={15} color={entry.directory ? color.accent : color.muted} style={{ alignSelf: "center" }} />
       {renaming ? (
-        <Row flex={1}>
+        <Row flex={1} style={{ alignSelf: "center" }}>
           <TextField
             id="files-rename"
             autoFocus
@@ -439,17 +440,18 @@ function EntryRow({ files, entry, index }: { files: FilesInfo; entry: RemoteEntr
           />
         </Row>
       ) : (
-        <Row flex={1} gap={6} align="center" style={{ minWidth: 0 }}>
-          <Text size={13} color={color.text} style={{ shrink: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", opacity: entry.name.startsWith(".") ? 0.7 : 1 }}>{entry.name}</Text>
-          {entry.link != null ? <Row style={{ shrink: 0 }}><Glyph name="link" size={12} color={color.faint} /></Row> : null}
-          {entry.link != null && !compact() ? <Text size={12} color={color.faint} style={{ ...mono, shrink: 4, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{`→ ${entry.link || "?"}`}</Text> : null}
-        </Row>
+        <TextLine flex={1} height={36} size={13} gap={6} style={{ minWidth: 0 }}>
+          <Text size={13} color={color.text} style={{ shrink: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", opacity: entry.name.startsWith(".") ? 0.7 : 1 }}>{entry.name}</Text>
+          {entry.link != null ? <Row style={{ shrink: 0, alignSelf: "center" }}><Glyph name="link" size={12} color={color.faint} /></Row> : null}
+          {entry.link != null && !compact() ? <Text size={12} color={color.faint} style={{ ...mono, shrink: 4, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{`→ ${entry.link || "?"}`}</Text> : null}
+        </TextLine>
       )}
       {compact() && selected ? null : <Text size={12} color={color.faint} style={{ ...mono, width: 80, shrink: 0, textAlign: "end" }}>{entry.directory ? "" : size(entry.size)}</Text>}
       {compact() ? null : <Text size={12} color={color.faint} style={{ width: 130, textAlign: "end" }}>{when(entry.modified)}</Text>}
-      {extraColumns(files) ? <Text size={12} color={color.faint} style={{ width: 100, shrink: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{entryType(entry)}</Text> : null}
+      {extraColumns(files) ? <Text size={12} color={color.faint} style={{ width: 100, shrink: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{entryType(entry)}</Text> : null}
       {extraColumns(files) ? <Text size={12} color={color.faint} style={{ ...mono, width: 92, shrink: 0 }}>{permissionsText(entry)}</Text> : null}
-      {extraColumns(files) ? <Text size={12} color={color.faint} style={{ width: 120, shrink: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{ownerText(entry)}</Text> : null}
+      {extraColumns(files) ? <Text size={12} color={color.faint} style={{ width: 120, shrink: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{ownerText(entry)}</Text> : null}
+      </TextLine>
       {/* A phone shows the actions of the selected row only, where the size column was. */}
       {/* Beside the local pane the name needs the room: the actions show on the selected row only. */}
       <Row gap={2} style={compact() || paneShown(files) ? { display: selected ? "flex" : "none", shrink: 0 } : { width: ACTIONS_WIDTH, justify: "end", opacity: selected ? 1 : 0.0 }}>
@@ -542,7 +544,7 @@ function TransferRow({ files, transfer }: { files: FilesInfo; transfer: Transfer
     >
       <Row gap={8} align="center">
         <Glyph name={transfer.direction === "up" ? "upload" : "download"} size={13} color={tone} />
-        <Text size={12.5} color={color.text} style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{name}</Text>
+        <Text size={12.5} color={color.text} style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{name}</Text>
         <Row gap={2} style={{ shrink: 0 }}>
           {/* A file downloaded to edit: open it again, or send the edited copy back over the original. */}
           {transfer.edit && transfer.state === "done" ? <IconAction id={`transfer-${transfer.id}-edit`} icon="code" size={22} label={t("Open {name} in the editor", { name })} onClick={() => openLocalFile(transfer.edit!.local)} /> : null}
@@ -558,7 +560,7 @@ function TransferRow({ files, transfer }: { files: FilesInfo; transfer: Transfer
           />
         </Row>
       </Row>
-      <Text size={11.5} color={transfer.state === "error" ? color.danger : color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{transferStatus(transfer)}</Text>
+      <Text size={11.5} color={transfer.state === "error" ? color.danger : color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{transferStatus(transfer)}</Text>
       <Row style={{ height: 3, radius: 2, background: color.line }}>
         <Row style={{ width: `${Math.round(fraction * 100)}%`, height: 3, radius: 2, background: tone }} />
       </Row>
@@ -704,7 +706,7 @@ function StatusBar({ files, shown }: { files: FilesInfo; shown: RemoteEntry[] })
     : `${plural(folders, "{count} folder", "{count} folders")}, ${plural(shown.length - folders, "{count} file", "{count} files")} · ${size(total(shown))}`;
   return (
     <Row align="center" gap={8} style={{ height: 28, shrink: 0, padding: { left: 16, right: 16 }, borderColor: color.line, borderWidth: { top: 1 } }}>
-      <Text size={11.5} color={color.faint} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{text}</Text>
+      <Text size={11.5} color={color.faint} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{text}</Text>
       {files.hideHidden ? <Text size={11.5} color={color.faint} style={{ shrink: 0 }}>{t("Hidden files not shown")}</Text> : null}
       {filtered ? <Text size={11.5} color={color.faint} style={{ shrink: 0 }}>{plural(filtered, "{count} hidden by name filters", "{count} hidden by name filters")}</Text> : null}
     </Row>
@@ -725,10 +727,12 @@ function FilterChip({ files, value, label, count }: { files: FilesInfo; value: T
       focusable
       control={{ role: "tab", label, selected: on }}
       onClick={() => { state.transfers = value; refresh(); }}
-      style={{ direction: "row", align: "center", gap: 4, height: 24, padding: { left: 7, right: 7 }, radius: radius.control - 2, cursor: "pointer", background: on ? color.raised : "transparent", hover: { background: on ? color.raised : color.hover } }}
+      style={{ direction: "row", align: "center", height: 24, padding: { left: 7, right: 7 }, radius: radius.control - 2, cursor: "pointer", background: on ? color.raised : "transparent", hover: { background: on ? color.raised : color.hover } }}
     >
-      <Text size={11.5} weight={600} color={on ? color.text : color.muted} style={{ whiteSpace: "nowrap" }}>{label}</Text>
-      <Text size={11} color={color.faint} style={mono}>{String(count)}</Text>
+      <TextLine height={24} gap={4}>
+        <Text size={11.5} weight={600} color={on ? color.text : color.muted} style={{ whiteSpace: "nowrap" }}>{label}</Text>
+        <Text size={11.5} color={color.faint} style={mono}>{String(count)}</Text>
+      </TextLine>
     </Pressable>
   );
 }
@@ -744,7 +748,7 @@ function Transfers({ files, narrow }: { files: FilesInfo; narrow: boolean }) {
       ? { height: 220, shrink: 0, overflow: "hidden", padding: 12, background: color.panel, borderColor: color.line, borderWidth: { top: 1 } }
       : { width: 320, shrink: 1, minWidth: 220, overflow: "hidden", padding: 16, background: color.panel, borderColor: color.line, borderWidth: { left: 1 } }}>
       <Row align="center" gap={2} style={{ shrink: 0 }}>
-        <Text size={13} weight={650} color={color.text} style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{t("Transfers")}</Text>
+        <Text size={13} weight={650} color={color.text} style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{t("Transfers")}</Text>
         {files.paused
           ? <IconAction id={`transfers-${files.id}-resume`} icon="play" size={26} color={color.accent} label={t("Resume the queue")} onClick={() => pauseTransfers(files, false)} />
           : <IconAction id={`transfers-${files.id}-pause`} icon="pause" size={26} label={t("Pause the queue")} onClick={() => pauseTransfers(files, true)} />}
@@ -955,11 +959,14 @@ function MenuItem(props: { id: string; icon: IconId; label: string; detail?: str
       onClick={run}
       onKeyDown={key => { if (key === "Enter") run(); }}
       control={{ role: "menuitem", label: props.label }}
-      style={{ direction: "row", align: "center", gap: 10, height: MENU_ITEM, padding: { left: 10, right: 10 }, radius: radius.control - 2, cursor: "pointer", hover: { background: color.hover }, active: { background: color.lineStrong }, focusVisible: { outlineWidth: 2, outlineColor: color.accent } }}
+      style={{ direction: "row", align: "center", height: MENU_ITEM, padding: { left: 10, right: 10 }, radius: radius.control - 2, cursor: "pointer", hover: { background: color.hover }, active: { background: color.lineStrong }, focusVisible: { outlineWidth: 2, outlineColor: color.accent } }}
     >
-      <Glyph name={props.icon} size={14} color={props.danger ? color.danger : color.muted} />
-      <Text size={13} weight={500} color={props.danger ? color.danger : color.text} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{props.label}</Text>
-      {props.detail ? <Text size={11.5} color={color.faint} style={{ ...mono, shrink: 0 }}>{props.detail}</Text> : null}
+      <TextLine flex={1} height={MENU_ITEM} size={13} gap={10}>
+        <Glyph name={props.icon} size={14} color={props.danger ? color.danger : color.muted} style={{ alignSelf: "center" }} />
+        <Text size={13} weight={500} color={props.danger ? color.danger : color.text} style={{ shrink: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{props.label}</Text>
+        {/* The detail (a shortcut, an address) gets the room the label leaves, never the label's. */}
+        {props.detail ? <Text size={11.5} color={color.faint} style={{ ...mono, width: 0, grow: 1, minWidth: 0, textAlign: "end", whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{props.detail}</Text> : null}
+      </TextLine>
     </Pressable>
   );
 }
@@ -1116,7 +1123,7 @@ function DeleteDialog() {
             {open.entries.slice(0, LISTED).map(entry => (
               <Row key={entry.name} gap={8} align="center">
                 <Glyph name={entry.directory ? "folder" : "file"} size={14} color={entry.directory ? color.accent : color.muted} />
-                <Text size={13} color={color.text} style={{ ...mono, fontSize: 12.5, whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{entry.name}</Text>
+                <Text size={13} color={color.text} style={{ ...mono, fontSize: 12.5, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{entry.name}</Text>
               </Row>
             ))}
             {count > LISTED ? <Hint>{t("and {count} more", { count: count - LISTED })}</Hint> : null}
@@ -1317,7 +1324,7 @@ function FileFactsView({ label, path, facts }: { label: string; path: string; fa
     <Column gap={6}>
       <Label>{label}</Label>
       {/* A long path keeps its end, where the file and its folder are. */}
-      <Text size={12.5} color={color.text} style={{ ...mono, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 }}>{path.length > 42 ? `…${path.slice(-41)}` : path}</Text>
+      <Text size={12.5} color={color.text} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{path.length > 42 ? `…${path.slice(-41)}` : path}</Text>
       <Row gap={10} align="center">
         <Glyph name="file" size={22} color={color.muted} />
         <Column gap={2}>

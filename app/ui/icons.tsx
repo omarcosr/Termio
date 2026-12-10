@@ -1,5 +1,5 @@
 import { Icon } from "@tarve/core";
-import type { SvgNode } from "@tarve/core";
+import type { Style, SvgNode } from "@tarve/core";
 
 // Lucide geometry (ISC licence), drawn at one stroke width everywhere.
 const p = (d: string): SvgNode => ["path", { d }];
@@ -57,6 +57,6 @@ const nodes = {
 
 export type IconId = keyof typeof nodes;
 
-export function Glyph({ name, size = 16, color, strokeWidth = 1.75 }: { name: IconId; size?: number; color?: string; strokeWidth?: number }) {
-  return <Icon iconNode={nodes[name]} size={size} color={color} strokeWidth={strokeWidth} />;
+export function Glyph({ name, size = 16, color, strokeWidth = 1.75, style }: { name: IconId; size?: number; color?: string; strokeWidth?: number; style?: Style }) {
+  return <Icon iconNode={nodes[name]} size={size} color={color} strokeWidth={strokeWidth} style={style} />;
 }

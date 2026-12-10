@@ -4,6 +4,7 @@ import {
   closePane,
   closeTab,
   connect,
+  editHost,
   focusPane,
   installAgent,
   lockVault,
@@ -33,14 +34,14 @@ import {
   dismissFault, refresh, saveAppearance } from "../state/store";
 import type { DragEndEvent } from "@tarve/core";
 import { Glyph, type IconId } from "../ui/icons";
-import { ANDROID, touch, Action, compact, Dialog, dialogWidth, IconAction, InfoTip, mono, TextField, Hint, Label } from "../ui/kit";
+import { ANDROID, touch, Action, compact, Dialog, dialogWidth, IconAction, InfoTip, mono, TextField, TextLine, Hint, Label } from "../ui/kit";
 import { byUse, noteCommand } from "../state/commands";
 import { shortcutText, type ShortcutAction } from "../state/shortcuts";
 import { color, font, radius, labels, shadow } from "../ui/tokens";
-import { cancelPath, closeFileMenu, FileOverlays, Files } from "./Files";
+import { cancelPath, closeFileMenu, copyText, FileOverlays, Files, openMenu, type MenuEntry } from "./Files";
 import { closeBookmarks } from "./Bookmarks";
 import { HostKeyPrompt } from "./HostKeyPrompt";
-import { closeImport, Hosts, QuickConnect, quickBar, address as hostAddress, matches as hostMatches } from "./Hosts";
+import { closeImport, Hosts, QuickConnect, quickBar, address as hostAddress, matches as hostMatches, sshCommand } from "./Hosts";
 import { closeNewKey, Keychain, KnownHosts } from "./Keychain";
 import { Snippets } from "./Snippets";
 import { Sync } from "./Sync";
@@ -104,16 +105,53 @@ export function middleClickTab(event: { phase: "down" | "up" | "wheel"; id: stri
   return true;
 }
 
+/** A tab's right-click menu: its panes, its host's actions, and closing tabs. */
+export function tabMenu(tab: Tab): MenuEntry[] {
+  const hostId = tab.kind === "files" ? tab.files?.host : ui.sessions[tab.focus]?.host;
+  const host = hostId ? ui.hosts.find(record => record.id === hostId) : undefined;
+  const items: MenuEntry[] = host ? [{ icon: "terminal", label: t("New session"), run: () => connect(host.id) }] : [];
+  if (tab.kind === "terminal") {
+    if (host) items.push({ icon: "refresh", label: t("Reconnect"), run: () => reconnect(tab.focus) });
+    if (tab.panes.length < 4 && !compact()) {
+      items.push(
+        { icon: "columns", label: t("Split right"), run: () => { activate(tab.id); split("row"); } },
+        { icon: "rows", label: t("Split down"), run: () => { activate(tab.id); split("column"); } },
+      );
+    }
+  }
+  if (host) {
+    items.push("-");
+    if (tab.kind === "terminal") items.push({ icon: "folder", label: t("Files"), run: () => openFiles(host.id) });
+    if (ui.auditSettings.enabled) items.push({ icon: "shield", label: t("Security audit"), run: () => openAudit(host.id) });
+    items.push(
+      "-",
+      // The editor lives beside the host list, which a tab covers.
+      { icon: "pencil", label: t("Edit host"), run: () => { ui.view = "hosts"; activate("home"); editHost(host.id); } },
+      { icon: "copy", label: t("Copy address"), detail: hostAddress(host.data), run: () => copyText(hostAddress(host.data)) },
+      { icon: "terminal", label: t("Copy the SSH command"), run: () => copyText(sshCommand(host.data)) },
+    );
+  }
+  const others = ui.tabs.filter(item => item.id !== tab.id);
+  const right = ui.tabs.slice(ui.tabs.findIndex(item => item.id === tab.id) + 1);
+  if (items.length) items.push("-");
+  items.push({ icon: "x", label: t("Close tab"), run: () => closeTab(tab.id) });
+  if (others.length) items.push({ icon: "x", label: t("Close other tabs"), run: () => { for (const other of others) closeTab(other.id); activate(tab.id); } });
+  if (right.length) items.push({ icon: "x", label: t("Close tabs to the right"), run: () => { for (const other of right) closeTab(other.id); } });
+  return items;
+}
+
 function TabButton({ tab }: { tab: Tab }) {
   const active = ui.active === tab.id;
   const title = tabTitle(tab);
   const target = ui.drag !== undefined && ui.dropZone === `tab:${tab.id}`;
   const dragged = ui.drag?.kind === "tab" && ui.drag.id === tab.id;
+  const context = (position: { x: number; y: number }) => openMenu(position.x, position.y, tabMenu(tab));
   return (
     <Pressable
       key={tab.id}
       id={tabNodeId(tab.id)}
       focusable={false}
+      onContextMenu={context}
       // A middle press closes the tab: it neither selects it nor drags it, and a closed tab is not activated.
       onClick={() => { if (middlePressed !== tab.id && ui.tabs.some(item => item.id === tab.id)) activate(tab.id); }}
       draggable
@@ -143,8 +181,8 @@ function TabButton({ tab }: { tab: Tab }) {
       <Row id={tabNodeId(tab.id, "mark")} style={{ align: "center", justify: "center", shrink: 0, pointerEvents: "none" }}>
         {tab.kind === "files" ? <Glyph name="folder" size={13} color={active ? color.accent : color.muted} /> : <Row style={{ width: 6, height: 6, radius: 3, background: tabTone(tab) }} />}
       </Row>
-      <Text id={tabNodeId(tab.id, "title")} size={12.5} weight={active ? 600 : 500} color={active ? color.text : color.muted} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", flex: 1, minWidth: 0 }}>{title}</Text>
-      <IconAction id={`tab-${tab.id}-close`} icon="x" size={22} label={t("Close {title}", { title })} focusable={false} onClick={() => closeTab(tab.id)} />
+      <Text id={tabNodeId(tab.id, "title")} size={12.5} weight={active ? 600 : 500} color={active ? color.text : color.muted} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", shrink: 1, minWidth: 0 }}>{title}</Text>
+      <IconAction id={`tab-${tab.id}-close`} icon="x" size={22} label={t("Close {title}", { title })} focusable={false} onClick={() => closeTab(tab.id)} onContextMenu={context} />
     </Pressable>
   );
 }
@@ -176,8 +214,11 @@ function Tabs() {
   const home = ui.active === "home";
   const narrow = compact();
   const quick = narrow ? undefined : quickSlot();
-  if (quickBar.shown !== (quick !== undefined)) {
-    quickBar.shown = quick !== undefined;
+  // Until the title bar is measured nobody knows where the field goes; guessing the hosts page
+  // drew it there for a frame and then took it away.
+  const shown = narrow || titleSizes.title ? quick !== undefined : undefined;
+  if (quickBar.shown !== shown) {
+    quickBar.shown = shown;
     queueMicrotask(refresh);
   }
   const strip = [
@@ -255,11 +296,13 @@ function NewMenuItem(props: { id: string; mark: unknown; title: string; detail?:
       onClick={props.onClick}
       onKeyDown={key => { if (key === "Enter") props.onClick(); }}
       control={{ role: "menuitem", label: props.title }}
-      style={{ direction: "row", align: "center", gap: 10, height: touch() ? 44 : 36, padding: { left: 10, right: 10 }, radius: radius.control - 2, cursor: "pointer", hover: { background: color.hover }, active: { background: color.lineStrong }, focusVisible: { outlineWidth: 2, outlineColor: color.accent } }}
+      style={{ direction: "row", align: "center", height: touch() ? 44 : 36, padding: { left: 10, right: 10 }, radius: radius.control - 2, cursor: "pointer", hover: { background: color.hover }, active: { background: color.lineStrong }, focusVisible: { outlineWidth: 2, outlineColor: color.accent } }}
     >
-      <Row style={{ width: 16, align: "center", justify: "center", shrink: 0 }}>{props.mark as never}</Row>
-      <Text size={13} weight={550} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", shrink: 1, minWidth: 0 }}>{props.title}</Text>
-      {props.detail ? <Text size={11.5} color={color.faint} style={{ ...mono, flex: 1, textAlign: "end", whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{props.detail}</Text> : null}
+      <TextLine flex={1} height={touch() ? 44 : 36} size={13} gap={10}>
+        <Row style={{ width: 16, align: "center", justify: "center", shrink: 0, alignSelf: "center" }}>{props.mark as never}</Row>
+        <Text size={13} weight={550} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", shrink: 1, minWidth: 0 }}>{props.title}</Text>
+        {props.detail ? <Text size={11.5} color={color.faint} style={{ ...mono, flex: 1, textAlign: "end", whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{props.detail}</Text> : null}
+      </TextLine>
     </Pressable>
   );
 }
@@ -353,7 +396,7 @@ function TabSwitch() {
     >
       {tab ? (tab.kind === "files" ? <Glyph name="folder" size={13} color={color.accent} /> : <Row style={{ width: 6, height: 6, radius: 3, background: tabTone(tab), shrink: 0 }} />) : null}
       <Row flex={1} style={{ minWidth: 0, overflow: "hidden" }}>
-        <Text size={12.5} weight={600} color={tab ? color.text : color.muted} style={{ minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{tab ? tabTitle(tab) : count === 1 ? t("1 open") : t("{count} open", { count })}</Text>
+        <Text size={12.5} weight={600} color={tab ? color.text : color.muted} style={{ minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{tab ? tabTitle(tab) : count === 1 ? t("1 open") : t("{count} open", { count })}</Text>
       </Row>
       <Row style={{ minWidth: 20, height: 20, padding: { left: 6, right: 6 }, radius: 10, background: color.accentSoft, align: "center", justify: "center", shrink: 0 }}>
         <Text size={11} weight={700} color={color.accent}>{String(count)}</Text>
@@ -377,8 +420,8 @@ function TabSwitcher() {
     >
       <Row style={{ width: 18, align: "center", justify: "center", shrink: 0 }}>{icon as never}</Row>
       <Column flex={1} gap={2} style={{ minWidth: 0 }}>
-        <Text size={13.5} weight={active ? 650 : 500} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{title}</Text>
-        {detail ? <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{detail}</Text> : null}
+        <Text size={13.5} weight={active ? 650 : 500} color={color.text} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{title}</Text>
+        {detail ? <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{detail}</Text> : null}
       </Column>
       {onClose ? <IconAction id={`switcher-close-${key}`} icon="x" size={40} label={t("Close {title}", { title })} onClick={onClose} /> : null}
     </Pressable>
@@ -516,10 +559,12 @@ function SyncBadge() {
 /** A plain row of the sidebar's foot: an icon, and its label unless the sidebar is collapsed. */
 function SideAction({ icon, label, hint, collapsed, onClick }: { icon: IconId; label: string; hint?: string; collapsed: boolean; onClick: () => void }) {
   return (
-    <Pressable focusable onClick={onClick} control={{ role: "button", label }} style={{ direction: "row", align: "center", justify: collapsed ? "center" : "start", gap: 10, height: 34, cursor: "pointer", padding: collapsed ? 0 : { left: 10, right: 10 }, radius: radius.control, hover: { background: color.hover }, focusVisible: { outlineWidth: 2, outlineColor: color.accent } }}>
-      <Glyph name={icon} size={15} color={color.muted} />
-      {collapsed ? null : <Text size={13} color={color.muted} style={{ flex: 1 }}>{label}</Text>}
-      {collapsed || !hint ? null : <Text size={11} color={color.faint} style={mono}>{hint}</Text>}
+    <Pressable focusable onClick={onClick} control={{ role: "button", label }} style={{ direction: "row", align: "center", justify: collapsed ? "center" : "start", height: 34, cursor: "pointer", padding: collapsed ? 0 : { left: 10, right: 10 }, radius: radius.control, hover: { background: color.hover }, focusVisible: { outlineWidth: 2, outlineColor: color.accent } }}>
+      <TextLine flex={collapsed ? undefined : 1} height={34} size={13} gap={10}>
+        <Glyph name={icon} size={15} color={color.muted} style={{ alignSelf: "center" }} />
+        {collapsed ? null : <Text size={13} color={color.muted} style={{ flex: 1 }}>{label}</Text>}
+        {collapsed || !hint ? null : <Text size={11} color={color.faint} style={mono}>{hint}</Text>}
+      </TextLine>
     </Pressable>
   );
 }
@@ -573,7 +618,7 @@ function BottomNav() {
             style={{ direction: "column", align: "center", justify: "center", gap: 4, minWidth: 0, cursor: active ? "default" : "pointer", radius: radius.control, focusVisible: { outlineWidth: 2, outlineColor: color.accent } }}
           >
             <Glyph name={item.icon} size={19} color={active ? color.accent : color.muted} />
-            <Text size={10.5} weight={active ? 650 : 500} color={active ? color.text : color.muted} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{item.label}</Text>
+            <Text size={10.5} weight={active ? 650 : 500} color={active ? color.text : color.muted} style={{ maxWidth: "100%", whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{item.label}</Text>
           </Pressable>
         );
       })}
@@ -633,14 +678,19 @@ function latencyTone(ms: number): string {
   return ms < 80 ? color.ok : ms < 250 ? color.warn : color.danger;
 }
 
-function StatusBar({ info, panes }: { info: SessionInfo; panes: number }) {
+function StatusBar({ info, panes, width }: { info: SessionInfo; panes: number; width: number }) {
   const host = ui.hosts.find(record => record.id === info.host);
   const narrow = compact();
+  // Split panes share the window: below these widths the optional pieces go, so the rest keeps its size.
+  const tight = narrow || width < 760;
+  const cramped = width < 480;
+  const gap = tight ? 8 : 14;
   const where = host ? `${host.data.user || "root"}@${host.data.address}${host.data.port && host.data.port !== 22 ? `:${host.data.port}` : ""}` : t("local shell");
   return (
-    <Row gap={narrow ? 8 : 14} align="center" style={{ height: narrow ? 34 : 28, padding: { left: 4, right: 6 }, background: color.panel, borderColor: color.line, borderWidth: { top: 1 } }}>
-      {/* Equal flexible sides keep the server's resources centred on the bar. */}
-      <Row flex={1} gap={narrow ? 8 : 14} align="center" style={{ minWidth: 0 }}>
+    <Row gap={gap} align="center" style={{ height: narrow ? 34 : 28, padding: { left: 4, right: 6 }, background: color.panel, borderColor: color.line, borderWidth: { top: 1 } }}>
+      {/* Equal flexible sides keep the server's resources centred on the bar. The sides keep their
+          items whole, so when room runs out the resources give way first, dropping whole metrics. */}
+      <TextLine flex={1} height={22} gap={gap}>
       <Pressable
         focusable={false}
         draggable
@@ -648,49 +698,54 @@ function StatusBar({ info, panes }: { info: SessionInfo; panes: number }) {
         onDragEnd={finishDrag}
         onClick={() => focusPane(info.session)}
         control={{ role: "button", label: t("Drag to move this terminal") }}
-        style={{ direction: "row", align: "center", gap: 8, height: 22, shrink: 1, minWidth: 0, cursor: "grab", padding: { left: 4, right: 8 }, radius: radius.control, hover: { background: color.hover } }}
+        style={{ direction: "row", align: "center", height: 22, shrink: 0, cursor: "grab", padding: { left: 4, right: 8 }, radius: radius.control, hover: { background: color.hover } }}
       >
-        <Glyph name="grip" size={12} color={color.faint} />
-        <Row gap={6} align="center">
-          <Row style={{ width: 6, height: 6, radius: 3, background: statusTone[info.status] }} />
-          <Text size={11.5} color={color.muted}>{info.status}</Text>
-        </Row>
-        <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", shrink: 1, minWidth: 0 }}>{where}</Text>
+        <TextLine height={22} gap={8}>
+          <Glyph name="grip" size={12} color={color.faint} style={{ alignSelf: "center" }} />
+          <Row style={{ width: 6, height: 6, radius: 3, margin: { right: -2 }, background: statusTone[info.status], alignSelf: "center" }} />
+          {cramped ? null : <Text size={11.5} color={color.muted} style={{ whiteSpace: "nowrap" }}>{t(info.status)}</Text>}
+        </TextLine>
       </Pressable>
       {info.transport === "agent" && !narrow ? (
-        <Row gap={5} align="center">
-          <Glyph name="shield" size={12} color={color.accent} />
-          <Text size={11.5} color={color.muted}>{t("resumable")}</Text>
-        </Row>
+        <TextLine height={22} gap={5} style={{ shrink: 0 }}>
+          <Glyph name="shield" size={12} color={color.accent} style={{ alignSelf: "center" }} />
+          {tight ? null : <Text size={11.5} color={color.muted} style={{ whiteSpace: "nowrap" }}>{t("resumable")}</Text>}
+        </TextLine>
       ) : null}
       {info.latency !== undefined && info.host ? (
-        <Row gap={6} align="center">
-          <Glyph name="activity" size={12} color={latencyTone(info.latency)} />
-          <Text size={11.5} color={color.muted} style={mono}>{`${info.latency} ms`}</Text>
-        </Row>
+        <TextLine height={22} gap={6} style={{ shrink: 0 }}>
+          <Glyph name="activity" size={12} color={latencyTone(info.latency)} style={{ alignSelf: "center" }} />
+          <Text size={11.5} color={color.muted} style={{ ...mono, whiteSpace: "nowrap" }}>{`${info.latency} ms`}</Text>
+        </TextLine>
       ) : null}
-      {narrow ? null : info.forwards.map(forward => (
+      {tight ? null : info.forwards.map(forward => (
         <InfoTip
           key={forward.label}
           id={`tip:forward-${info.session}-${forward.label}`}
           side="top"
           trigger={
-            <Row gap={5} align="center">
-              <Glyph name="route" size={12} color={forward.ok ? color.ok : color.danger} />
-              <Text size={11.5} color={color.faint} style={mono}>{forward.label.split(":")[0]!}</Text>
-            </Row>
+            <TextLine height={22} gap={5} style={{ shrink: 0 }}>
+              <Glyph name="route" size={12} color={forward.ok ? color.ok : color.danger} style={{ alignSelf: "center" }} />
+              <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap" }}>{forward.label.split(":")[0]!}</Text>
+            </TextLine>
           }
           content={forward.ok ? t("Port forward {label} is active", { label: forward.label }) : t("Port forward {label} failed: {error}", { label: forward.label, error: forward.message ?? "" })}
         />
       ))}
       <StatsUnavailable info={info} />
-      </Row>
+      {/* No width of its own: the address takes only the room left, the first thing to give way. */}
+      <Text size={11.5} color={color.faint} style={{ ...mono, width: 0, grow: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{where}</Text>
+      </TextLine>
       {resourcePlace() === "status" ? <ResourceBar info={info} place="status" /> : null}
-      <Row flex={1} gap={narrow ? 8 : 14} align="center" justify="end">
-      {info.size && !narrow ? <Text size={11.5} color={color.faint} style={mono}>{info.size}</Text> : null}
-      {narrow ? null : <IconAction id={`pane-${info.session}-split-right`} icon="columns" size={24} label={t("Split right")} onClick={() => split("row")} />}
-      {narrow ? null : <IconAction id={`pane-${info.session}-split-down`} icon="rows" size={24} label={t("Split down")} onClick={() => split("column")} />}
-      {info.host && info.transport === "ssh" && !ANDROID ? <AgentChip hostId={info.host} session={info.session} /> : null}
+      <Row flex={1} gap={gap} align="center" justify="end">
+      {info.size && !tight ? (
+        <TextLine height={22} style={{ shrink: 0 }}>
+          <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap" }}>{info.size}</Text>
+        </TextLine>
+      ) : null}
+      {narrow || cramped ? null : <IconAction id={`pane-${info.session}-split-right`} icon="columns" size={24} label={t("Split right")} onClick={() => split("row")} />}
+      {narrow || cramped ? null : <IconAction id={`pane-${info.session}-split-down`} icon="rows" size={24} label={t("Split down")} onClick={() => split("column")} />}
+      {info.host && info.transport === "ssh" && !ANDROID ? <AgentChip hostId={info.host} session={info.session} iconOnly={tight} /> : null}
       {info.host ? <AuditButton id={`pane-${info.session}-audit`} hostId={info.host} /> : null}
       {info.host ? <IconAction id={`pane-${info.session}-files`} icon="folder" size={24} label={t("Open files")} onClick={() => openFiles(info.host!)} /> : null}
       {panes > 1 ? <IconAction id={`pane-${info.session}-close`} icon="x" size={24} label={t("Close pane")} onClick={() => closePane(info.session)} /> : null}
@@ -706,7 +761,7 @@ function resourcePlace(): "status" | "top" | "bottom" {
 }
 
 /** Plain-SSH sessions offer the agent; once asked, the chip shows each step and the outcome. */
-function AgentChip({ hostId, session }: { hostId: string; session: number }) {
+function AgentChip({ hostId, session, iconOnly }: { hostId: string; session: number; iconOnly: boolean }) {
   const install = ui.agentInstall[hostId];
   const running = install?.state === "checking" || install?.state === "uploading";
   const [icon, tone, label]: [IconId, string, string] =
@@ -719,10 +774,11 @@ function AgentChip({ hostId, session }: { hostId: string; session: number }) {
       focusable={false}
       onClick={running ? undefined : install?.state === "done" ? () => reconnect(session) : () => installAgent(hostId)}
       control={{ role: "button", label }}
-      style={{ direction: "row", align: "center", gap: 6, height: 22, shrink: 0, cursor: running ? "default" : "pointer", padding: { left: 8, right: 8 }, radius: 11, background: color.accentSoft, maxWidth: 420, hover: { background: color.hover } }}
+      style={{ direction: "row", align: "center", gap: 6, height: 22, shrink: 0, cursor: running ? "default" : "pointer", padding: { left: 8, right: 8 }, radius: 11, background: color.accentSoft, maxWidth: 240, hover: { background: color.hover } }}
     >
       <Glyph name={icon} size={12} color={tone} />
-      {compact() ? null : <Text size={11.5} weight={600} color={tone} style={{ whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{label}</Text>}
+      {/* A failure's message has no length limit: it stays in the label and the notice, not the bar. */}
+      {iconOnly || install?.state === "error" ? null : <Text size={11.5} weight={600} color={tone} style={{ minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{label}</Text>}
     </Pressable>
   );
 }
@@ -764,7 +820,7 @@ function TerminalTab({ tab, visible }: { tab: Tab; visible: boolean }) {
                 {ui.drag && visible && !carried.includes(session) ? <DropZones session={session} /> : null}
               </Pressable>
               {resourcePlace() === "bottom" ? <ResourceBar info={info} place="bottom" /> : null}
-              <StatusBar info={info} panes={tab.panes.length} />
+              <StatusBar info={info} panes={tab.panes.length} width={!compact() && tab.direction === "row" ? viewport().width / tab.panes.length : viewport().width} />
               {/* A phone has no keyboard until a text field asks for one: this row holds it. */}
               {touch() && tab.focus === session ? <SoftKeyboard session={session} /> : null}
             </Column>

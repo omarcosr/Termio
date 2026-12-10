@@ -112,20 +112,18 @@ impl KeyEnvelope {
         let salt = random::<16>().to_vec();
         let nonce = random::<24>();
         let wrapping = derive(password, &salt, kdf)?;
-        let wrapped = XChaCha20Poly1305::new(wrapping.as_ref().into())
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg: data_key, aad: WRAP_AAD })
+        let wrapped = XChaCha20Poly1305::new((&*wrapping).into())
+            .encrypt((&nonce).into(), Payload { msg: data_key, aad: WRAP_AAD })
             .map_err(|_| VaultError::Corrupt("could not wrap the key".into()))?;
         Ok(Self { kdf, salt, nonce: nonce.to_vec(), wrapped })
     }
 
     /// The data key, or `WrongPassword`.
     pub fn open(&self, password: &str) -> Result<Zeroizing<[u8; 32]>> {
-        if self.nonce.len() != 24 {
-            return Err(VaultError::Corrupt("bad key nonce".into()));
-        }
+        let nonce: &XNonce = self.nonce.as_slice().try_into().map_err(|_| VaultError::Corrupt("bad key nonce".into()))?;
         let wrapping = derive(password, &self.salt, self.kdf)?;
-        let key = XChaCha20Poly1305::new(wrapping.as_ref().into())
-            .decrypt(XNonce::from_slice(&self.nonce), Payload { msg: &self.wrapped, aad: WRAP_AAD })
+        let key = XChaCha20Poly1305::new((&*wrapping).into())
+            .decrypt(nonce, Payload { msg: &self.wrapped, aad: WRAP_AAD })
             .map_err(|_| VaultError::WrongPassword)?;
         let key = Zeroizing::new(key);
         let mut out = Zeroizing::new([0u8; 32]);
@@ -246,8 +244,8 @@ impl Vault {
         let header_bytes = &file[12..body_start];
         let header: Header = serde_json::from_slice(header_bytes).map_err(|_| corrupt("unreadable header"))?;
         let key = header.envelope.open(password)?;
-        let plain = XChaCha20Poly1305::new(key.as_ref().into())
-            .decrypt(XNonce::from_slice(&file[body_start..body_start + 24]), Payload { msg: &file[body_start + 24..], aad: &file[..body_start] })
+        let plain = XChaCha20Poly1305::new((&*key).into())
+            .decrypt(file[body_start..body_start + 24].try_into().unwrap(), Payload { msg: &file[body_start + 24..], aad: &file[..body_start] })
             .map_err(|_| corrupt("the contents do not match their checksum"))?;
         let plain = Zeroizing::new(plain);
         let body: Body = serde_json::from_slice(&plain).map_err(|_| corrupt("unreadable records"))?;
@@ -263,8 +261,8 @@ impl Vault {
         file.extend_from_slice(&header);
         let plain = Zeroizing::new(serde_json::to_vec(&self.body).expect("records serialize"));
         let nonce = random::<24>();
-        let sealed = XChaCha20Poly1305::new(self.key.as_ref().into())
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg: &plain, aad: &file })
+        let sealed = XChaCha20Poly1305::new((&*self.key).into())
+            .encrypt((&nonce).into(), Payload { msg: &plain, aad: &file })
             .map_err(|_| VaultError::Corrupt("could not encrypt".into()))?;
         file.extend_from_slice(&nonce);
         file.extend_from_slice(&sealed);
@@ -414,7 +412,7 @@ impl Vault {
 pub fn seal_with(key: &[u8; 32], plain: &[u8], aad: &[u8]) -> Vec<u8> {
     let nonce = random::<24>();
     let mut out = nonce.to_vec();
-    out.extend(XChaCha20Poly1305::new(key.into()).encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad }).expect("encryption"));
+    out.extend(XChaCha20Poly1305::new(key.into()).encrypt((&nonce).into(), Payload { msg: plain, aad }).expect("encryption"));
     out
 }
 
@@ -423,7 +421,7 @@ pub fn unseal_with(key: &[u8; 32], sealed: &[u8], aad: &[u8]) -> Result<Zeroizin
         return Err(VaultError::Corrupt("sealed data is truncated".into()));
     }
     XChaCha20Poly1305::new(key.into())
-        .decrypt(XNonce::from_slice(&sealed[..24]), Payload { msg: &sealed[24..], aad })
+        .decrypt(sealed[..24].try_into().unwrap(), Payload { msg: &sealed[24..], aad })
         .map(Zeroizing::new)
         .map_err(|_| VaultError::Corrupt("sealed data does not match its checksum".into()))
 }

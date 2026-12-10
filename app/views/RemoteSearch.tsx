@@ -2,7 +2,7 @@ import { Column, Pressable, Row, Scroll, Text } from "@tarve/core";
 import { cancelSearch, downloadFound, joinPath, refresh, searchRemote, type FilesInfo, type Found, type SearchQuery } from "../state/store";
 import { navigateRemote } from "../state/local";
 import { Glyph } from "../ui/icons";
-import { compact, Dialog, dialogWidth, Action, Hint, IconAction, Label, TextField, mono } from "../ui/kit";
+import { compact, Dialog, dialogWidth, Action, Hint, IconAction, Label, TextField, TextLine, mono } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
 import { locale, plural, t } from "../i18n";
 import { size } from "./Files";
@@ -141,16 +141,18 @@ function FoundRow({ files, found }: { files: FilesInfo; found: Found }) {
       control={{ role: "option", label: joinPath(dir, entry.name) }}
       style={{ direction: "row", align: "center", gap: 10, minHeight: 40, padding: { left: 10, right: 4 }, radius: radius.control, cursor: "pointer", hover: { background: color.raised } }}
     >
-      <Glyph name={entry.directory ? "folder" : "file"} size={14} color={entry.directory ? color.accent : color.muted} />
-      <Column flex={1} gap={1} style={{ minWidth: 0 }}>
-        <Row gap={6} align="center" style={{ minWidth: 0 }}>
-          <Text size={13} color={color.text} style={{ shrink: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{entry.name}</Text>
-          {entry.link != null ? <Row style={{ shrink: 0 }}><Glyph name="link" size={11} color={color.faint} /></Row> : null}
-        </Row>
-        <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{dir}</Text>
-      </Column>
-      {compact() ? null : <Text size={12} color={color.faint} style={{ ...mono, width: 72, shrink: 0, textAlign: "end" }}>{entry.directory ? "" : size(entry.size)}</Text>}
-      {compact() ? null : <Text size={12} color={color.faint} style={{ width: 120, shrink: 0, textAlign: "end" }}>{date}</Text>}
+      <TextLine flex={1} height={40} size={12} gap={10} style={{ minWidth: 0 }}>
+        <Glyph name={entry.directory ? "folder" : "file"} size={14} color={entry.directory ? color.accent : color.muted} style={{ alignSelf: "center" }} />
+        <Column flex={1} gap={1} style={{ minWidth: 0, alignSelf: "center" }}>
+          <Row gap={6} align="center" style={{ minWidth: 0 }}>
+            <Text size={13} color={color.text} style={{ shrink: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{entry.name}</Text>
+            {entry.link != null ? <Row style={{ shrink: 0 }}><Glyph name="link" size={11} color={color.faint} /></Row> : null}
+          </Row>
+          <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{dir}</Text>
+        </Column>
+        {compact() ? null : <Text size={12} color={color.faint} style={{ ...mono, width: 72, shrink: 0, textAlign: "end" }}>{entry.directory ? "" : size(entry.size)}</Text>}
+        {compact() ? null : <Text size={12} color={color.faint} style={{ width: 120, shrink: 0, textAlign: "end" }}>{date}</Text>}
+      </TextLine>
       <IconAction id={`found-open-${joinPath(dir, entry.name)}`} icon="folderInput" label={entry.directory ? t("Open {name}", { name: entry.name }) : t("Go to the folder of {name}", { name: entry.name })} onClick={() => goTo(found)} />
       <IconAction id={`found-get-${joinPath(dir, entry.name)}`} icon="download" label={t("Download {name}", { name: entry.name })} onClick={() => void downloadFound(files, [found])} />
     </Pressable>

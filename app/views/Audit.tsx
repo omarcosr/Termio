@@ -265,7 +265,7 @@ export function AuditChip({ hostId }: { hostId: string }) {
   return (
     <Pressable focusable control={{ role: "button", label: t("Security report: {label}", { label }) }} onClick={() => { ui.auditOpen = hostId; }} style={{ direction: "row", align: "center", gap: 5, height: 22, padding: { left: 7, right: 8 }, radius: 11, cursor: "pointer", borderColor: tone, borderWidth: 1, hover: { background: color.hover } }}>
       {running ? <Row style={{ width: 11, height: 11, spin: 800 }}><Glyph name="loader" size={11} color={tone} /></Row> : <Glyph name="shield" size={11} color={tone} />}
-      <Text size={11} weight={600} color={tone} style={{ whiteSpace: "nowrap" }}>{label}</Text>
+      <Text size={11.5} weight={600} color={tone} style={{ whiteSpace: "nowrap" }}>{label}</Text>
     </Pressable>
   );
 }
@@ -295,7 +295,7 @@ export function AuditCard({ hostId }: { hostId: string }) {
           </Text>
         </Column>
       </Row>
-      <Row gap={8}>
+      <Row gap={8} style={{ wrap: true }}>
         <Action label={report ? t("Open report") : t("Set up and run")} icon="shield" tone={report ? "quiet" : "primary"} onClick={() => { ui.auditOpen = hostId; }} />
         {report ? <Action label={t("Run again")} icon="refresh" busy={running} onClick={() => runAudit(hostId)} /> : null}
       </Row>
@@ -330,7 +330,7 @@ export function Audit() {
       <Column style={{ width, height, radius: 14, overflow: "hidden" }}>
         <Row align="center" gap={10} style={{ height: 58, shrink: 0, padding: { left: gutter, right: 14 }, borderColor: color.line, borderWidth: { bottom: 1 } }}>
           <Glyph name="shield" size={17} color={color.accent} />
-          <Text size={16} weight={650} color={color.text} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{`${t("Security audit")} · ${name}`}</Text>
+          <Text size={16} weight={650} color={color.text} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{`${t("Security audit")} · ${name}`}</Text>
           {report && !narrow ? <Action label={t("Copy report")} icon="copy" onClick={() => { void clipboard.writeText(markdown(name, report)).then(() => toast(t("Report copied as Markdown"))); }} /> : null}
           {enabled && hostId ? <Action label={running ? t("Running…") : report ? t("Run again") : t("Run audit")} icon="refresh" tone={report ? "quiet" : "primary"} busy={running} onClick={() => runAudit(hostId)} /> : null}
           <IconAction icon="x" label={t("Close")} onClick={() => { ui.auditOpen = undefined; }} />

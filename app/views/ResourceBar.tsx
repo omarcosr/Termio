@@ -2,7 +2,7 @@ import { Column, Pressable, Row, Scroll, Text, viewport } from "@tarve/core";
 import { monitor, shownDetail, type MetricId, type MonitorOptions, type ServerStats } from "../state/monitor";
 import { ui, type SessionInfo } from "../state/store";
 import { Glyph } from "../ui/icons";
-import { compact, Dialog, dialogWidth, IconAction, InfoTip, mono } from "../ui/kit";
+import { compact, Dialog, dialogWidth, DropLead, IconAction, InfoTip, mono, TextLine } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
 import { t } from "../i18n";
 import { size } from "./Files";
@@ -134,7 +134,7 @@ function tone(percent: number | undefined): string {
 function Meter({ percent, width }: { percent: number; width?: number }) {
   const filled = Math.max(0, Math.min(100, percent));
   return (
-    <Row flex={width ? undefined : 1} style={{ width, height: 4, radius: 2, overflow: "hidden", background: color.line }}>
+    <Row flex={width ? undefined : 1} style={{ width, height: 4, radius: 2, overflow: "hidden", background: color.line, alignSelf: "center" }}>
       <Row style={{ width: `${filled}%`, height: "100%", background: percent >= 90 ? color.danger : percent >= 75 ? color.warn : color.accent }} />
     </Row>
   );
@@ -151,24 +151,29 @@ export function ResourceBar({ info, place }: { info: SessionInfo; place: "status
   });
   if (!items.length) return null;
   const narrow = compact();
+  const gap = narrow ? 10 : 16;
   return (
     <Pressable
       focusable={false}
       onClick={() => { monitor.detail = info.session; }}
       control={{ role: "button", label: t("Server resources: open the details") }}
       style={{
-        direction: "row", align: "center", gap: narrow ? 10 : 16, overflow: "hidden", cursor: "pointer", opacity: info.status === "connected" ? 1 : 0.45, hover: { background: color.hover },
+        // Metrics that do not fit wrap onto a second line its height hides: they drop whole, from
+        // the end. The gap after DropLead is the left inset.
+        direction: "row", align: "center", gap, wrap: true, overflow: "hidden", cursor: "pointer", opacity: info.status === "connected" ? 1 : 0.45, hover: { background: color.hover },
+        padding: { left: 0, right: gap },
         ...(place === "status"
-          ? { height: 22, shrink: 1, minWidth: 0, padding: { left: 8, right: 8 }, radius: radius.control }
-          : { height: 23, shrink: 0, padding: { left: 10, right: 10 }, background: color.panel, borderColor: color.line, borderWidth: place === "top" ? { bottom: 1 } : { top: 1 } }),
+          ? { height: 22, shrink: 1, minWidth: 0, radius: radius.control }
+          : { height: 23, shrink: 0, background: color.panel, borderColor: color.line, borderWidth: place === "top" ? { bottom: 1 } : { top: 1 } }),
       }}
     >
+      <DropLead />
       {items.map(({ metric, view }) => (
-        <Row key={metric} gap={5} align="center" style={{ shrink: 0 }}>
-          {view.label ? <Text size={11} color={color.faint} style={{ whiteSpace: "nowrap" }}>{view.label}</Text> : null}
+        <TextLine key={metric} height={22} gap={5} style={{ shrink: 0 }}>
+          {view.label ? <Text size={11.5} color={color.faint} style={{ whiteSpace: "nowrap" }}>{view.label}</Text> : null}
           <Text size={11.5} color={tone(view.percent)} style={{ ...mono, whiteSpace: "nowrap" }}>{view.value}</Text>
           {view.percent !== undefined && !narrow ? <Meter percent={view.percent} width={28} /> : null}
-        </Row>
+        </TextLine>
       ))}
     </Pressable>
   );
@@ -181,6 +186,7 @@ export function StatsUnavailable({ info }: { info: SessionInfo }) {
     <InfoTip
       id={`tip:stats-${info.session}`}
       side="top"
+      style={{ alignSelf: "center" }}
       trigger={<Glyph name="activity" size={12} color={color.faint} />}
       content={info.statsUnavailable ? t("Server resources unavailable: {reason}", { reason: info.statsUnavailable }) : t("Server resources unavailable")}
     />
@@ -200,11 +206,11 @@ function Section({ title, children }: { title: string; children: unknown }) {
 
 function Line({ label, value, percent }: { label: string; value: string; percent?: number }) {
   return (
-    <Row gap={12} align="center" style={{ height: 26 }}>
-      <Text size={12.5} color={color.muted} style={{ width: 150, shrink: 0, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{label}</Text>
+    <TextLine height={26} size={12.5} gap={12}>
+      <Text size={12.5} color={color.muted} style={{ width: 150, shrink: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{label}</Text>
       {percent !== undefined ? <Meter percent={percent} /> : <Row flex={1} />}
       <Text size={12.5} color={tone(percent)} style={{ ...mono, whiteSpace: "nowrap", shrink: 0 }}>{value}</Text>
-    </Row>
+    </TextLine>
   );
 }
 
@@ -295,7 +301,7 @@ export function ServerStatsDetail() {
       <Column style={{ width, height, radius: 14, overflow: "hidden" }}>
         <Row align="center" gap={10} style={{ height: 58, shrink: 0, padding: { left: gutter, right: 14 }, borderColor: color.line, borderWidth: { bottom: 1 } }}>
           <Glyph name="activity" size={17} color={color.accent} />
-          <Text size={16} weight={650} color={color.text} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{host ? `${t("Server resources")} · ${host.data.name}` : t("Server resources")}</Text>
+          <Text size={16} weight={650} color={color.text} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{host ? `${t("Server resources")} · ${host.data.name}` : t("Server resources")}</Text>
           <IconAction icon="x" label={t("Close")} onClick={close} />
         </Row>
         {info && info.status !== "connected" ? <Text size={12} color={color.faint} style={{ padding: { left: gutter, right: gutter, top: 12 } }}>{t("The last sample before the link was lost.")}</Text> : null}

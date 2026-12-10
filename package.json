@@ -33,11 +33,11 @@
     "ship": "bun scripts/ship.ts"
   },
   "dependencies": {
-    "@tarve/core": "0.14.0-alpha"
+    "@tarve/core": "0.15.1"
   },
   "devDependencies": {
     "@types/bun": "latest",
-    "typescript": "^5.9.0"
+    "typescript": "^7.0.2"
   },
   "tarve": {
     "name": "Termio",

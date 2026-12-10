@@ -46,7 +46,7 @@ export function HistoryList(props: { id: string; folders: string[]; pick?: numbe
           >
             <Row gap={8} align="center" style={{ minWidth: 0, pointerEvents: "none" }}>
               <Glyph name="folder" size={13} color={color.accent} />
-              <Text size={12.5} color={color.text} style={{ ...mono, flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", minWidth: 0 }}>{path}</Text>
+              <Text size={12.5} color={color.text} style={{ ...mono, flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{path}</Text>
             </Row>
           </Pressable>
           <Pressable
