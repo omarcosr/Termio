@@ -6,7 +6,9 @@ import {
   connect,
   editHost,
   focusPane,
+  agentChip,
   installAgent,
+  toast,
   lockVault,
   newHost,
   openFiles,
@@ -29,6 +31,8 @@ import {
   dropOnTab,
   endDrag,
   hoverDrop,
+  latencyText,
+  latencyTone,
   startDrag,
   type DropZone,
   dismissFault, refresh, saveAppearance } from "../state/store";
@@ -45,7 +49,7 @@ import { closeImport, Hosts, QuickConnect, quickBar, address as hostAddress, mat
 import { closeNewKey, Keychain, KnownHosts } from "./Keychain";
 import { Snippets } from "./Snippets";
 import { Sync } from "./Sync";
-import { dropSelection, openKeyboard, tapOpensKeyboard, pinchFont, SelectionOverlay, SoftKeyboard, TerminalPane } from "./TerminalPane";
+import { dropSelection, openKeyboard, tapOpensKeyboard, pinchFont, PasteDialog, SelectionOverlay, SoftKeyboard, TerminalPane } from "./TerminalPane";
 import { Unlock } from "./Unlock";
 import { Settings } from "./Settings";
 import { Audit, AuditButton } from "./Audit";
@@ -674,10 +678,6 @@ function SessionOverlay({ info }: { info: SessionInfo }) {
   );
 }
 
-function latencyTone(ms: number): string {
-  return ms < 80 ? color.ok : ms < 250 ? color.warn : color.danger;
-}
-
 function StatusBar({ info, panes, width }: { info: SessionInfo; panes: number; width: number }) {
   const host = ui.hosts.find(record => record.id === info.host);
   const narrow = compact();
@@ -714,8 +714,8 @@ function StatusBar({ info, panes, width }: { info: SessionInfo; panes: number; w
       ) : null}
       {info.latency !== undefined && info.host ? (
         <TextLine height={22} gap={6} style={{ shrink: 0 }}>
-          <Glyph name="activity" size={12} color={latencyTone(info.latency)} style={{ alignSelf: "center" }} />
-          <Text size={11.5} color={color.muted} style={{ ...mono, whiteSpace: "nowrap" }}>{`${info.latency} ms`}</Text>
+          <Glyph name="activity" size={12} color={color[latencyTone(info.latency)]} style={{ alignSelf: "center" }} />
+          <Text size={11.5} color={color.muted} style={{ ...mono, whiteSpace: "nowrap" }}>{latencyText(info)}</Text>
         </TextLine>
       ) : null}
       {tight ? null : info.forwards.map(forward => (
@@ -743,12 +743,13 @@ function StatusBar({ info, panes, width }: { info: SessionInfo; panes: number; w
           <Text size={11.5} color={color.faint} style={{ ...mono, whiteSpace: "nowrap" }}>{info.size}</Text>
         </TextLine>
       ) : null}
-      {narrow || cramped ? null : <IconAction id={`pane-${info.session}-split-right`} icon="columns" size={24} label={t("Split right")} onClick={() => split("row")} />}
-      {narrow || cramped ? null : <IconAction id={`pane-${info.session}-split-down`} icon="rows" size={24} label={t("Split down")} onClick={() => split("column")} />}
+      {/* The terminal takes no focus of its own: a control here that kept it would act again on every Enter typed into the pane. */}
+      {narrow || cramped ? null : <IconAction id={`pane-${info.session}-split-right`} icon="columns" size={24} focusable={false} label={t("Split right")} onClick={() => split("row")} />}
+      {narrow || cramped ? null : <IconAction id={`pane-${info.session}-split-down`} icon="rows" size={24} focusable={false} label={t("Split down")} onClick={() => split("column")} />}
       {info.host && info.transport === "ssh" && !ANDROID ? <AgentChip hostId={info.host} session={info.session} iconOnly={tight} /> : null}
       {info.host ? <AuditButton id={`pane-${info.session}-audit`} hostId={info.host} /> : null}
-      {info.host ? <IconAction id={`pane-${info.session}-files`} icon="folder" size={24} label={t("Open files")} onClick={() => openFiles(info.host!)} /> : null}
-      {panes > 1 ? <IconAction id={`pane-${info.session}-close`} icon="x" size={24} label={t("Close pane")} onClick={() => closePane(info.session)} /> : null}
+      {info.host ? <IconAction id={`pane-${info.session}-files`} icon="folder" size={24} focusable={false} label={t("Open files")} onClick={() => openFiles(info.host!)} /> : null}
+      {panes > 1 ? <IconAction id={`pane-${info.session}-close`} icon="x" size={24} focusable={false} label={t("Close pane")} onClick={() => closePane(info.session)} /> : null}
       </Row>
     </Row>
   );
@@ -763,22 +764,28 @@ function resourcePlace(): "status" | "top" | "bottom" {
 /** Plain-SSH sessions offer the agent; once asked, the chip shows each step and the outcome. */
 function AgentChip({ hostId, session, iconOnly }: { hostId: string; session: number; iconOnly: boolean }) {
   const install = ui.agentInstall[hostId];
-  const running = install?.state === "checking" || install?.state === "uploading";
+  const state = agentChip(hostId, session);
+  const reason = ui.sessions[session]?.agent?.reason ?? "";
   const [icon, tone, label]: [IconId, string, string] =
-    install?.state === "done" ? ["check", color.ok, t("Agent ready: reconnect to resume")]
-    : install?.state === "error" ? ["alert", color.danger, t("Agent install failed: {message}", { message: install.message })]
-    : running ? ["refresh", color.accent, install!.message]
+    state === "reconnect" ? ["check", color.ok, t("Agent ready: reconnect to resume")]
+    : state === "error" ? ["alert", color.danger, t("Agent install failed: {message}", { message: install!.message })]
+    : state === "running" ? ["refresh", color.accent, install!.message]
+    : state === "unavailable" ? ["alert", color.warn, t("Agent unavailable")]
     : ["download", color.accent, t("Make this session resumable")];
+  const click = state === "running" ? undefined
+    : state === "reconnect" ? () => reconnect(session)
+    : state === "unavailable" ? () => toast(t("The agent is installed but this session could not use it: {reason}", { reason }), "error")
+    : () => installAgent(hostId);
   return (
     <Pressable
       focusable={false}
-      onClick={running ? undefined : install?.state === "done" ? () => reconnect(session) : () => installAgent(hostId)}
-      control={{ role: "button", label }}
-      style={{ direction: "row", align: "center", gap: 6, height: 22, shrink: 0, cursor: running ? "default" : "pointer", padding: { left: 8, right: 8 }, radius: 11, background: color.accentSoft, maxWidth: 240, hover: { background: color.hover } }}
+      onClick={click}
+      control={{ role: "button", label: state === "unavailable" ? `${label}: ${reason}` : label }}
+      style={{ direction: "row", align: "center", gap: 6, height: 22, shrink: 0, cursor: click ? "pointer" : "default", padding: { left: 8, right: 8 }, radius: 11, background: color.accentSoft, maxWidth: 240, hover: { background: color.hover } }}
     >
       <Glyph name={icon} size={12} color={tone} />
       {/* A failure's message has no length limit: it stays in the label and the notice, not the bar. */}
-      {iconOnly || install?.state === "error" ? null : <Text size={11.5} weight={600} color={tone} style={{ minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{label}</Text>}
+      {iconOnly || state === "error" ? null : <Text size={11.5} weight={600} color={tone} style={{ minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{label}</Text>}
     </Pressable>
   );
 }
@@ -811,16 +818,17 @@ function TerminalTab({ tab, visible }: { tab: Tab; visible: boolean }) {
               {/* Not focusable: the keys belong to the terminal, and a focused Pressable would take
                   Enter and Space as clicks (and show its ring for them). Splits mark the focused
                   pane with the border above instead. */}
-              {resourcePlace() === "top" ? <ResourceBar info={info} place="top" /> : null}
+              {/* A hidden tab keeps only its surfaces: its bars and overlays are drawn once it shows. */}
+              {visible && resourcePlace() === "top" ? <ResourceBar info={info} place="top" /> : null}
               <Pressable flex={1} focusable={false} onClick={() => { focusPane(session); if (touch() && tapOpensKeyboard(session)) openKeyboard(session); }} onPinch={pinchFont} style={{ position: "relative", cursor: "default", padding: { left: index === 0 ? 3 : 0 }, background: color.terminal, radius: 0 }}>
                 <TerminalPane session={session} />
-                <SessionOverlay info={info} />
+                {visible ? <SessionOverlay info={info} /> : null}
                 {touch() ? <SelectionOverlay session={session} /> : null}
-                {ui.termSearch?.session === session ? <TermSearch /> : null}
+                {visible && ui.termSearch?.session === session ? <TermSearch /> : null}
                 {ui.drag && visible && !carried.includes(session) ? <DropZones session={session} /> : null}
               </Pressable>
-              {resourcePlace() === "bottom" ? <ResourceBar info={info} place="bottom" /> : null}
-              <StatusBar info={info} panes={tab.panes.length} width={!compact() && tab.direction === "row" ? viewport().width / tab.panes.length : viewport().width} />
+              {visible && resourcePlace() === "bottom" ? <ResourceBar info={info} place="bottom" /> : null}
+              {visible ? <StatusBar info={info} panes={tab.panes.length} width={!compact() && tab.direction === "row" ? viewport().width / tab.panes.length : viewport().width} /> : null}
               {/* A phone has no keyboard until a text field asks for one: this row holds it. */}
               {touch() && tab.focus === session ? <SoftKeyboard session={session} /> : null}
             </Column>
@@ -916,6 +924,7 @@ function TitleActions() {
  */
 export function handleBack(): boolean {
   if (ui.fault) { dismissFault(); return true; }
+  if (ui.heldPaste) { ui.heldPaste = undefined; return true; }
   if (closeFileMenu()) return true;
   if (closeBookmarks()) return true;
   if (switcherOpen) { switcherOpen = false; return true; }
@@ -948,6 +957,7 @@ export function Root() {
         </Column>
       ) : <Unlock />}
       {ready ? <FileOverlays /> : null}
+      {ready ? <PasteDialog /> : null}
       <FaultDialog />
     </Column>
   );
@@ -992,14 +1002,17 @@ function Shell() {
     <Column flex={1} style={{ minHeight: 0 }}>
       <Row flex={1} align="stretch" style={{ minHeight: 0 }}>
         {tab || narrow ? null : <Sidebar />}
-        <Column flex={1} style={{ minWidth: 0, display: tab ? "none" : "flex" }}>
-          {ui.view === "hosts" ? <Hosts /> : ui.view === "snippets" ? <Snippets /> : ui.view === "keys" ? <Keychain /> : ui.view === "known" ? <KnownHosts /> : ui.view === "forwards" ? <Forwards /> : <Sync />}
-        </Column>
+        {/* What a tab covers is not drawn: every render would otherwise build it again. */}
+        {tab ? null : (
+          <Column flex={1} style={{ minWidth: 0 }}>
+            {ui.view === "hosts" ? <Hosts /> : ui.view === "snippets" ? <Snippets /> : ui.view === "keys" ? <Keychain /> : ui.view === "known" ? <KnownHosts /> : ui.view === "forwards" ? <Forwards /> : <Sync />}
+          </Column>
+        )}
         {ui.tabs.map(item =>
-          // Every tab keeps its surfaces mounted, so switching costs no reconnect or repaint.
+          // Every terminal tab keeps its surfaces mounted, so switching costs no reconnect or repaint.
           item.kind === "terminal"
             ? <TerminalTab key={item.id} tab={item} visible={item.id === ui.active} />
-            : <Column key={item.id} flex={1} style={{ display: item.id === ui.active ? "flex" : "none", minWidth: 0 }}>{item.files ? <Files files={item.files} /> : null}</Column>,
+            : item.id === ui.active && item.files ? <Column key={item.id} flex={1} style={{ minWidth: 0 }}><Files files={item.files} /></Column> : null,
         )}
       </Row>
       {narrow && !tab ? <BottomNav /> : null}

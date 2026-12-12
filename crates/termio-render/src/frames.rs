@@ -3,7 +3,16 @@
 use crate::canvas::{Canvas, Rect};
 use crate::presenter::{PresentError, Presenter};
 use std::sync::OnceLock;
+#[cfg(not(test))]
+use std::thread::sleep;
 use std::time::{Duration, Instant};
+#[cfg(test)]
+use tests::{now, sleep};
+
+#[cfg(not(test))]
+fn now() -> Instant {
+    Instant::now()
+}
 
 type PresentFn = unsafe extern "C" fn(u64, *const u8, u32, u32, u32, u32) -> i32;
 
@@ -75,14 +84,17 @@ fn find_host_present() -> Option<PresentFn> {
 pub struct FramesPresenter {
     handle: u64,
     present: PresentFn,
-    last: Option<Instant>,
+    /// When the last frame went to the UI.
+    handed: Option<Instant>,
+    /// When the last present returned: the render thread has been painting since, at most.
+    returned: Option<Instant>,
 }
 
 impl FramesPresenter {
     pub fn new(handle: u64) -> Result<Self, PresentError> {
         let present = host_present()
             .ok_or_else(|| PresentError::Unsupported("tarve_surface_present is not loaded in this process".into()))?;
-        Ok(Self { handle, present, last: None })
+        Ok(Self { handle, present, handed: None, returned: None })
     }
 }
 
@@ -92,21 +104,104 @@ impl Presenter for FramesPresenter {
     }
 
     fn present(&mut self, canvas: &Canvas, _dirty: Option<Rect>) -> Result<(), PresentError> {
-        if let Some(last) = self.last {
-            let elapsed = last.elapsed();
-            if elapsed < MIN_INTERVAL {
-                std::thread::sleep(MIN_INTERVAL - elapsed);
-            }
+        let painted = now();
+        // No closer than the interval: a frame painted before its turn waits for it here. Mostly the
+        // wait after the frame before has used that time up; not after an idle spell, which that
+        // frame could not tell from its painting.
+        if let Some(wait) = self.handed.and_then(|handed| MIN_INTERVAL.checked_sub(now() - handed)) {
+            sleep(wait);
         }
+        let handed = now();
+        self.handed = Some(handed);
         // SAFETY: the canvas holds width × height × 4 bytes, which the runtime copies before returning.
         let code = unsafe {
             (self.present)(self.handle, canvas.pixels().as_ptr(), canvas.width(), canvas.height(), canvas.width() * 4, FORMAT_BGRX)
         };
-        self.last = Some(Instant::now());
         match code {
-            0 => Ok(()),
+            0 => {
+                // The wait for the next frame's turn comes before that one is painted, less the time
+                // painting this one took, so the next shows the newest output and goes out as soon as
+                // it is painted.
+                let painting = self.returned.map(|returned| painted - returned);
+                if let Some(wait) = painting.and_then(|painting| MIN_INTERVAL.checked_sub(now() - handed + painting)) {
+                    sleep(wait);
+                }
+                self.returned = Some(now());
+                Ok(())
+            }
             -1 => Err(PresentError::Gone),
             code => Err(PresentError::Backend(format!("tarve_surface_present returned {code}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::{LazyLock, Mutex};
+
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+    thread_local! {
+        /// The test's clock moves only when something sleeps, so a loaded machine's scheduling delay
+        /// never shows in the timings.
+        static ELAPSED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    pub(super) fn now() -> Instant {
+        *START + ELAPSED.get()
+    }
+
+    pub(super) fn sleep(wait: Duration) {
+        ELAPSED.set(ELAPSED.get() + wait);
+    }
+
+    static HANDED: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn host(_handle: u64, _pixels: *const u8, _width: u32, _height: u32, _stride: u32, _format: u32) -> i32 {
+        HANDED.lock().unwrap().push(now());
+        // Copying the frame.
+        sleep(MIN_INTERVAL / 8);
+        0
+    }
+
+    /// Bursts of frames, each taking half the interval to paint, with an idle spell between them.
+    #[test]
+    fn frames_go_out_as_soon_as_they_are_presented_and_no_closer_than_the_interval() {
+        const BURST: usize = 4;
+        let mut presenter = FramesPresenter { handle: 1, present: host, handed: None, returned: None };
+        let canvas = Canvas::new(4, 4);
+        let mut presented = Vec::new();
+        for burst in 0..3 {
+            if burst > 0 {
+                sleep(MIN_INTERVAL * 5);
+            }
+            for _ in 0..BURST {
+                // Painting the frame.
+                sleep(MIN_INTERVAL / 2);
+                presented.push(now());
+                presenter.present(&canvas, None).unwrap();
+            }
+        }
+        let handed = HANDED.lock().unwrap().clone();
+        assert_eq!(handed.len(), presented.len());
+        for pair in handed.windows(2) {
+            let apart = pair[1] - pair[0];
+            assert!(apart >= MIN_INTERVAL, "frames went out {apart:?} apart");
+        }
+        for (handed, presented) in handed.chunks(BURST).zip(presented.chunks(BURST)) {
+            // Painted faster than the interval, a burst goes out on it.
+            for pair in handed.windows(2) {
+                let apart = pair[1] - pair[0];
+                assert_eq!(apart, MIN_INTERVAL, "frames of a burst went out further apart than the interval");
+            }
+            // The second frame is painted before its turn: the first could not tell its painting
+            // time from the idle spell before it.
+            for index in [0].into_iter().chain(2..BURST) {
+                let held = handed[index] - presented[index];
+                assert!(held.is_zero(), "frame {index} of a burst reached the UI {held:?} after it was presented");
+            }
         }
     }
 }

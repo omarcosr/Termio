@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { answerConflict, closeTab, downloadEntries, dropOnNewTab, dropOnPane, dropOnTab, editorLaunch, fileUri, freeName, freePath, joinPath, localName, movableEntries, parseQuickConnect, planUpload, queueFor, restoreTransfers, resumeOffset, retryTransfer, saveDownload, saveQueues, shortTitle, startDrag, takeKept, ui, unfinishedTransfers, type FilesInfo, type Transfer } from "./store";
+import { agentChip, answerConflict, closeTab, downloadEntries, dropOnNewTab, dropOnPane, dropOnTab, editorLaunch, fileUri, freeName, freePath, joinPath, localName, movableEntries, parseQuickConnect, planUpload, queueFor, restoreTransfers, resumeOffset, retryTransfer, saveDownload, saveQueues, shortTitle, startDrag, takeKept, ui, unfinishedTransfers, type FilesInfo, type Transfer } from "./store";
 import { size, transferRate } from "../views/Files";
 import { listen } from "./store";
 import { dispatchCoreEvent } from "../core/events";
@@ -428,5 +428,31 @@ describe("installing a font", () => {
     dispatchCoreEvent({ type: "font.install", name: "Fira Code", state: "cancelled" });
     off();
     expect(ui.fontInstall["Fira Code"]).toBeUndefined();
+  });
+});
+
+describe("the agent chip of a plain-SSH session", () => {
+  test("after an install it asks for a reconnect once, then says why a reconnected session still runs over SSH", () => {
+    const fellBack = (session: number, kind: "agent" | "agent.missing", detail: string) => {
+      ui.sessions[session] = { session, title: "web", host: "h-agent", status: "connected", forwards: [] };
+      dispatchCoreEvent({ type: "session.notice", session, kind, detail });
+      dispatchCoreEvent({ type: "session.notice", session, kind: "transport", detail: "ssh" });
+    };
+    const off = listen();
+    try {
+      fellBack(911, "agent.missing", "termio-agent is not installed on this server; using plain SSH");
+      expect(agentChip("h-agent", 911)).toBe("offer");
+      dispatchCoreEvent({ type: "agent.install", host: "h-agent", state: "done", message: "Installed termio-agent 0.1.0" });
+      expect(agentChip("h-agent", 911)).toBe("reconnect");
+      fellBack(912, "agent", "the agent's UDP port 41234 is unreachable at 203.0.113.7; using plain SSH");
+      expect(agentChip("h-agent", 912)).toBe("unavailable");
+      expect(ui.sessions[912]!.agent?.reason).toContain("UDP port 41234");
+      fellBack(913, "agent.missing", "the agent on this server is outdated; install the agent again. Using plain SSH");
+      expect(agentChip("h-agent", 913)).toBe("offer");
+    } finally {
+      off();
+      for (const session of [911, 912, 913]) delete ui.sessions[session];
+      delete ui.agentInstall["h-agent"];
+    }
   });
 });

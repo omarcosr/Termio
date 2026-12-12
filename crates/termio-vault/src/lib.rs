@@ -18,7 +18,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 const MAGIC: &[u8; 8] = b"TERMIOV1";
 const WRAP_AAD: &[u8] = b"termio vault data key v1";
 const HISTORY_LIMIT: usize = 200;
+const VERSIONS_KEPT: usize = 5;
 
 #[derive(Debug)]
 pub enum VaultError {
@@ -327,8 +328,26 @@ impl Vault {
         }
     }
 
+    /// Keeps the newest `VERSIONS_KEPT` earlier versions of each record, `HISTORY_LIMIT` in all:
+    /// a record saved over and over would otherwise fill the history with copies of itself,
+    /// growing every save and pushing out what other records need to recover an edit.
     fn remember(&mut self, replaced: Record) {
         self.body.history.push(replaced);
+        let mut versions: HashMap<&str, usize> = HashMap::new();
+        let mut keep: Vec<bool> = self
+            .body
+            .history
+            .iter()
+            .rev()
+            .map(|record| {
+                let seen = versions.entry(record.id.as_str()).or_default();
+                *seen += 1;
+                *seen <= VERSIONS_KEPT
+            })
+            .collect();
+        keep.reverse();
+        let mut keep = keep.into_iter();
+        self.body.history.retain(|_| keep.next().unwrap_or(true));
         let excess = self.body.history.len().saturating_sub(HISTORY_LIMIT);
         self.body.history.drain(..excess);
     }
@@ -521,6 +540,31 @@ mod tests {
         let history: Vec<_> = vault.history("h").iter().map(|record| record.data["v"].as_i64()).collect();
         assert_eq!(history, vec![Some(2), Some(1)]);
         assert!(matches!(vault.remove("h"), Err(VaultError::NotFound(_))));
+    }
+
+    #[test]
+    fn saving_one_record_over_and_over_keeps_the_file_bounded() {
+        let dir = Dir::new("bounded");
+        let path = dir.file("v");
+        let mut vault = Vault::create_with(&path, "pw", FAST).unwrap();
+        vault.put("host", Some("other"), json!({ "v": 1 })).unwrap();
+        vault.put("host", Some("other"), json!({ "v": 2 })).unwrap();
+        let pad = "x".repeat(4000);
+        let mut save = |n: usize| {
+            vault.put("settings", Some("busy"), json!({ "n": n, "pad": pad })).unwrap();
+        };
+        (0..20).for_each(&mut save);
+        let settled = fs::metadata(&path).unwrap().len();
+        (20..320).for_each(&mut save);
+        let after = fs::metadata(&path).unwrap().len();
+        // Only the counters' digits may differ once the history holds as many versions as it keeps.
+        assert!(after <= settled + 128, "300 more saves grew the vault from {settled} to {after} bytes");
+        assert!(after < 12 * pad.len() as u64, "{after} bytes hold more than a few versions");
+
+        let vault = Vault::open(&path, "pw").unwrap();
+        let busy: Vec<_> = vault.history("busy").iter().map(|record| record.data["n"].as_u64()).collect();
+        assert_eq!(busy, (314..319).rev().map(Some).collect::<Vec<_>>(), "the newest earlier versions are kept");
+        assert_eq!(vault.history("other")[0].data["v"], 1, "another record's earlier version is not pushed out");
     }
 
     #[test]

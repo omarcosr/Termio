@@ -23,6 +23,8 @@ pub enum PointerPhase {
     Up,
     Wheel,
     Move,
+    /// A finger dragging the text on a touch screen.
+    Pan,
 }
 
 /// A pointer event in device pixels relative to the session's surface.
@@ -31,17 +33,26 @@ pub struct PointerEvent {
     pub x: f32,
     pub y: f32,
     pub button: i32,
-    /// Wheel turn in layout pixels; positive scrolls toward newer output.
+    /// Wheel turn in layout pixels, or how far a finger dragged (`Pan`) in device pixels;
+    /// positive scrolls toward newer output.
     pub delta_y: f32,
     pub mods: u32,
+}
+
+/// One end of a touch selection, where its handle is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handle {
+    Start,
+    End,
 }
 
 /// What a touch screen does to a terminal's selection (device pixels, relative to the surface).
 pub enum Select {
     /// Long press: the word under the finger, extended by the moves that follow.
     Word(f32, f32),
-    /// A handle dragged: from one point to another, character by character.
-    Range((f32, f32), (f32, f32)),
+    /// A handle dragged to a point: its end moves there, character by character, and the other
+    /// end stays where it is in the buffer, on the screen or not. Past it the two swap.
+    Drag(Handle, (f32, f32)),
     All,
     Clear,
     /// Only reports the selection.
@@ -56,6 +67,8 @@ pub struct SelectionView {
     /// Bottom-right of the last selected cell.
     pub end: (f32, f32),
     pub cell: (f32, f32),
+    /// After a drag: the end the dragged handle marks now.
+    pub dragged: Option<Handle>,
 }
 
 pub trait Session: Send + Sync {
@@ -65,8 +78,14 @@ pub trait Session: Send + Sync {
     }
     fn scene(self: Arc<Self>) -> Arc<dyn Scene>;
     fn key(&self, event: &KeyEvent<'_>);
-    /// Text that did not come from a key: paste, IME commit.
+    /// Typed text that did not come as a key: an IME commit, a soft keyboard's word.
     fn text(&self, text: &str);
+    /// Pasted text. False when it was held back for the user to confirm (`session.pasteHeld`);
+    /// `confirmed` sends it anyway.
+    fn paste(&self, text: &str, _confirmed: bool) -> bool {
+        self.text(text);
+        true
+    }
     fn pointer(&self, event: &PointerEvent);
     /// The text on screen now, one string per line, without trailing blanks.
     fn screen(&self) -> Vec<String>;

@@ -437,11 +437,17 @@ impl Vt {
         Some(((range.start.line.0 + offset, range.start.column.0), (range.end.line.0 + offset, range.end.column.0)))
     }
 
-    /// Selects character by character from one visible cell to another, whichever comes first.
-    pub fn select_range(&mut self, from: (usize, usize), to: (usize, usize)) {
-        let (first, last) = if (from.0, from.1) <= (to.0, to.1) { (from, to) } else { (to, from) };
-        self.select(SelectionKind::Simple, first.0, first.1, false);
-        self.select_to(last.0, last.1, true);
+    /// Selects character by character from one cell to another, whichever comes first. Cells are
+    /// (visible line, column) as `selection_bounds` gives them: in the scrollback or below the
+    /// screen too.
+    pub fn select_range(&mut self, from: (i32, usize), to: (i32, usize)) {
+        let (first, last) = if from <= to { (from, to) } else { (to, from) };
+        let offset = self.display_offset() as i32;
+        let point = |(line, column): (i32, usize)| Point::new(Line(line - offset), Column(column));
+        let mut selection = Selection::new(SelectionType::Simple, point(first), Side::Left);
+        selection.update(point(last), Side::Right);
+        self.term.selection = Some(selection);
+        self.stale = true;
     }
 
     /// Selects every line on the screen down to the last one with text.

@@ -1,10 +1,8 @@
 // The file browser's folder history: how often and when each folder was opened, remote ones on any
-// host and local ones apart, so each path field offers the ones in use. Saved per vault in the
-// `folders` settings record.
+// host and local ones apart, so each path field offers the ones in use. Kept on this device only
+// (device.ts), never in the vault.
 import { store } from "@tarve/core";
-import { core } from "../core/plugin";
-import type { Put } from "./folders";
-import type { VaultRecord } from "./store";
+import { device, type DeviceState } from "./device";
 
 /** How many folders the path field offers. */
 export const HISTORY_SHOWN = 8;
@@ -25,31 +23,31 @@ export type HistorySide = "remote" | "local";
 /** Folder path → its visits, per side. */
 export const folderHistory = store({ remote: {} as Visits, local: {} as Visits });
 
-export function loadFolderHistory(list: <T>(kind: string) => VaultRecord<T>[]): void {
-  const saved = list<{ visits?: Visits; local?: Visits }>("settings").find(record => record.id === "folders")?.data;
-  folderHistory.remote = { ...saved?.visits };
+export function loadFolderHistory(saved: DeviceState["folders"]): void {
+  folderHistory.remote = { ...saved?.remote };
   folderHistory.local = { ...saved?.local };
 }
 
-// Async, so a core that is not loaded fails the save like any other error rather than throwing.
-const corePut: Put = async request => core().callAsync(request);
+/** Where both histories go once one changes. */
+export type KeepFolders = (folders: { remote: Visits; local: Visits }) => void;
 
-/** A failed save only loses the ordering, so it is not worth an error on screen. */
-async function save(side: HistorySide, visits: Visits, put: Put): Promise<void> {
+const keepFolders: KeepFolders = folders => device.keep("folders", folders);
+
+function save(side: HistorySide, visits: Visits, keep: KeepFolders): void {
   folderHistory[side] = visits;
-  await put({ op: "records.put", kind: "settings", id: "folders", data: { visits: folderHistory.remote, local: folderHistory.local } }).catch((error: unknown) => console.error("[termio] folder history", error));
+  keep({ remote: folderHistory.remote, local: folderHistory.local });
 }
 
 /** Records that a folder was opened. */
-export async function noteFolder(side: HistorySide, path: string, now = Date.now(), put: Put = corePut): Promise<void> {
+export function noteFolder(side: HistorySide, path: string, now = Date.now(), keep = keepFolders): void {
   const visits: Visits = { ...folderHistory[side], [path]: { count: (folderHistory[side][path]?.count ?? 0) + 1, last: now } };
-  await save(side, Object.fromEntries(Object.entries(visits).sort(([, a], [, b]) => b.last - a.last).slice(0, HISTORY_KEPT)), put);
+  save(side, Object.fromEntries(Object.entries(visits).sort(([, a], [, b]) => b.last - a.last).slice(0, HISTORY_KEPT)), keep);
 }
 
 /** Takes a folder out of the history. */
-export async function forgetFolder(side: HistorySide, path: string, put: Put = corePut): Promise<void> {
+export function forgetFolder(side: HistorySide, path: string, keep = keepFolders): void {
   const { [path]: _, ...rest } = folderHistory[side];
-  await save(side, rest, put);
+  save(side, rest, keep);
 }
 
 /** The most opened folders holding `typed`, the more recent first on a tie; `except` left out. */

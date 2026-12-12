@@ -1,7 +1,7 @@
 // The native core (crates/termio-core) as a Tarve plugin: opens the library, binds its C ABI
 // and exposes a typed client. Terminal pixels never pass through here: the core presents them
 // straight into the <surface>; this side carries control requests, input and events.
-import { definePlugin } from "@tarve/core";
+import { definePlugin, type AppHandle } from "@tarve/core";
 import { existsSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { dispatchCoreEvent, type CoreEvent } from "./events";
@@ -38,7 +38,8 @@ export interface KeyInput extends Modifiers {
   key: string;
 }
 
-export type PointerPhase = "down" | "up" | "wheel" | "move";
+/** `pan`: a finger dragging the text, `deltaY` in device pixels. */
+export type PointerPhase = "down" | "up" | "wheel" | "move" | "pan";
 
 export interface PointerInput extends Modifiers {
   phase: PointerPhase;
@@ -46,7 +47,7 @@ export interface PointerInput extends Modifiers {
   x: number;
   y: number;
   button?: number;
-  /** Wheel turn in layout pixels. */
+  /** Wheel turn in layout pixels; a pan's drag in device pixels. */
   deltaY?: number;
 }
 
@@ -65,12 +66,31 @@ export interface Core {
   resize(session: number, width: number, height: number, scale: number): void;
   detach(session: number): void;
   key(session: number, input: KeyInput): void;
-  /** Text that is not a key press: a paste or an IME commit. */
+  /** Typed text that is not a key press: an IME commit, a soft keyboard's word. Pastes go through `session.paste`. */
   text(session: number, text: string): void;
   pointer(session: number, input: PointerInput): void;
 }
 
 let client: Core | undefined;
+let installedIn: AppHandle | undefined;
+
+/** The app the core is installed in, for commands a view sends outside a render (`scrollTo`). */
+export function app(): AppHandle {
+  if (!installedIn) throw new Error("termio core is not loaded: pass termioCore to createApp({ plugins })");
+  return installedIn;
+}
+
+export type AppEvent = Parameters<Parameters<AppHandle["onEvent"]>[0]>[0];
+const appListeners = new Set<(event: AppEvent) => void>();
+
+/**
+ * Every event of the app the core is installed in, as `app.onEvent` delivers it. For input read
+ * without an element handler: Tarve renders the whole app after each event a handler takes.
+ */
+export function onAppEvent(listener: (event: AppEvent) => void): () => void {
+  appListeners.add(listener);
+  return () => appListeners.delete(listener);
+}
 
 /** The core client; available once the app's plugins are set up. */
 export function core(): Core {
@@ -80,7 +100,7 @@ export function core(): Core {
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const PHASES: Record<PointerPhase, number> = { down: 0, up: 1, wheel: 2, move: 3 };
+const PHASES: Record<PointerPhase, number> = { down: 0, up: 1, wheel: 2, move: 3, pan: 4 };
 
 /** UTF-8 bytes and their length; never an empty view, so the address is always valid. */
 function utf8(text: string): [Uint8Array, number] {
@@ -118,12 +138,18 @@ export const termioCore = definePlugin({
 
     // Core events arrive on Tarve's plugin channel, one JSON document each, from any core thread.
     const off = ctx.events("termio.events").on(bytes => dispatchCoreEvent(JSON.parse(decoder.decode(bytes)) as CoreEvent));
+    installedIn = ctx.app;
+    const offApp = ctx.app.onEvent(event => {
+      for (const listener of appListeners) listener(event);
+    });
     // Events emitted before the app starts wait in Tarve and arrive once it is up.
     const started = native.termio_init(ctx.emitAddress());
     if (started !== 0) throw new Error(`termio core failed to start (${started})`);
     ctx.onClosed(() => {
       client = undefined;
+      installedIn = undefined;
       off();
+      offApp();
     });
 
     // Bun's FFI takes a u64 as bigint; txiki.js and QuickJS take numbers.

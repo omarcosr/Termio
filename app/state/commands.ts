@@ -1,10 +1,8 @@
 // The command palette's history: when each command was last chosen, so the palette opens with the
-// ones in use on top. Saved per vault in the `commands` settings record, like the name filters.
+// ones in use on top. Kept on this device only (device.ts), never in the vault.
 import { store, type CommandItem } from "@tarve/core";
-import { core } from "../core/plugin";
 import { t } from "../i18n";
-import type { Put } from "./folders";
-import type { VaultRecord } from "./store";
+import { device } from "./device";
 
 /** How many used commands the palette lifts into its first group. */
 export const RECENT_LIMIT = 8;
@@ -12,16 +10,14 @@ export const RECENT_LIMIT = 8;
 /** Command value → when it was last chosen (ms). */
 export const commandUse = store({ last: {} as Record<string, number> });
 
-export function loadCommandUse(list: <T>(kind: string) => VaultRecord<T>[]): void {
-  commandUse.last = { ...list<{ last?: Record<string, number> }>("settings").find(record => record.id === "commands")?.data.last };
+export function loadCommandUse(saved: Record<string, number> | undefined): void {
+  commandUse.last = { ...saved };
 }
 
-const corePut: Put = request => core().callAsync(request);
-
-/** Records a choice; a failed save only loses the ordering, so it is not worth an error on screen. */
-export async function noteCommand(value: string, now = Date.now(), put: Put = corePut): Promise<void> {
+/** Records a choice. */
+export function noteCommand(value: string, now = Date.now(), keep = (last: Record<string, number>) => device.keep("commands", last)): void {
   commandUse.last = { ...commandUse.last, [value]: now };
-  await put({ op: "records.put", kind: "settings", id: "commands", data: { last: commandUse.last } }).catch((error: unknown) => console.error("[termio] command history", error));
+  keep(commandUse.last);
 }
 
 /** The commands used most recently first, under their own group; the rest as given. */

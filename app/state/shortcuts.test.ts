@@ -96,6 +96,7 @@ describe("shortcut conflicts", () => {
 
   test("the terminal's copy and paste and the file list's keys count as taken inside a tab", () => {
     expect(conflicts(settings({ lock: "Ctrl+Shift+V" }))).toEqual({ lock: ["terminal-paste"] });
+    expect(conflicts(settings({ lock: "Ctrl+V" }, false))).toEqual({ lock: ["terminal-paste"] });
     // Ctrl+C takes Shift in a tab, where Ctrl+Shift+C copies; without the rule it is the file list's copy.
     expect(conflicts(settings({ lock: "Ctrl+C" }))).toEqual({ lock: ["terminal-copy"] });
     expect(conflicts(settings({ lock: "Ctrl+C" }, false))).toEqual({ lock: ["files-copy"] });

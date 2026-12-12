@@ -85,8 +85,14 @@ fn put(vault: &mut Vault, kind: &str, id: Option<&str>, data: Value) -> Result<R
     };
     // Flags the UI got back are not data.
     data.retain(|key, _| !(key.starts_with("has") && key.chars().nth(3).is_some_and(char::is_uppercase)));
+    // When this device last connected is kept on it (`device_file`); the stamp older versions show
+    // stays as they saved it.
+    let device_only: &[&str] = if kind == "host" { &["lastConnected"] } else { &[] };
+    for field in device_only {
+        data.remove(*field);
+    }
     if let Some(existing) = id.and_then(|id| vault.get(id)) {
-        for field in secret_fields(kind) {
+        for field in secret_fields(kind).iter().chain(device_only) {
             if !data.contains_key(*field) && let Some(kept) = existing.data.get(*field) {
                 data.insert((*field).to_owned(), kept.clone());
             }
@@ -408,6 +414,21 @@ pub fn call(operation: &str, request: &Value) -> Option<Result<Value, String>> {
         .inspect(|_| sync_in_background()),
         "records.remove" => with_vault(|vault| vault.remove(text(request, "id")?).map_err(|error| error.to_string()).map(|_| json!({})))
             .inspect(|_| sync_in_background()),
+        "device.load" => with_vault(|vault| {
+            let file = device_file();
+            migrate_device(vault, &file)?;
+            Ok(json!({ "state": load_device(vault, &file)? }))
+        }),
+        "device.save" => with_vault(|vault| {
+            // The UI thread's last save (the app closing, the vault locking) and the worker's may
+            // cross: the vault lock orders them, and an older one landing late is dropped.
+            let seq = request["seq"].as_u64().unwrap_or(0);
+            if seq >= DEVICE_SEQ.load(Ordering::Acquire) {
+                save_device(vault, &device_file(), &request["state"])?;
+                DEVICE_SEQ.store(seq, Ordering::Release);
+            }
+            Ok(json!({}))
+        }),
         "keys.generate" => with_vault(|vault| {
             let name = text(request, "name")?;
             let (private, info) = termio_transport::keys::generate_ed25519(&format!("{name} (Termio)"))?;
@@ -475,6 +496,10 @@ pub fn call(operation: &str, request: &Value) -> Option<Result<Value, String>> {
                     _ => None,
                 },
                 padding: request["padding"].as_f64().unwrap_or(6.0).clamp(0.0, 32.0) as f32,
+                clipboard: crate::terminal::ClipboardKeys {
+                    right_button: request["rightButtonClipboard"].as_bool().unwrap_or(true),
+                    ctrl: request["ctrlClipboard"].as_bool().unwrap_or(true),
+                },
             });
             registry().relayout_all();
             Ok(json!({}))
@@ -554,12 +579,12 @@ pub fn call(operation: &str, request: &Value) -> Option<Result<Value, String>> {
             Ok(json!({ "id": id }))
         })(),
         "session.select" => (|| {
-            use crate::session::Select;
+            use crate::session::{Handle, Select};
             let id = request["id"].as_u64().ok_or("missing id")? as u32;
             let point = |key: &str| (request[key]["x"].as_f64().unwrap_or(0.0) as f32, request[key]["y"].as_f64().unwrap_or(0.0) as f32);
             let action = match request["action"].as_str().unwrap_or("get") {
                 "word" => Select::Word(point("at").0, point("at").1),
-                "range" => Select::Range(point("from"), point("to")),
+                "drag" => Select::Drag(if request["handle"] == "start" { Handle::Start } else { Handle::End }, point("at")),
                 "all" => Select::All,
                 "clear" => Select::Clear,
                 _ => Select::Get,
@@ -570,7 +595,15 @@ pub fn call(operation: &str, request: &Value) -> Option<Result<Value, String>> {
                 "start": { "x": view.start.0, "y": view.start.1 },
                 "end": { "x": view.end.0, "y": view.end.1 },
                 "cell": { "w": view.cell.0, "h": view.cell.1 },
+                "dragged": view.dragged.map(|handle| if handle == Handle::Start { "start" } else { "end" }),
             })) }))
+        })(),
+        "session.paste" => (|| {
+            let id = request["id"].as_u64().ok_or("missing id")? as u32;
+            let text = request["text"].as_str().ok_or("missing text")?;
+            let confirmed = request["confirmed"].as_bool().unwrap_or(false);
+            let pasted = registry().with(id, |entry| entry.session.paste(text, confirmed)).ok_or("unknown session")?;
+            Ok(json!({ "pasted": pasted }))
         })(),
         "session.search" | "session.searchNext" | "session.searchClear" => (|| {
             let id = request["id"].as_u64().ok_or("missing id")? as u32;
@@ -1224,6 +1257,64 @@ fn save_queue(file: &std::path::Path, host: &str, transfers: Value) -> Result<()
     std::fs::rename(&partial, file).map_err(|error| error.to_string())
 }
 
+/// The folder history, command use and when each host was last connected: kept on this device
+/// beside the vault and named after it, sealed with its key, and never synced.
+fn device_file() -> PathBuf {
+    path().with_extension("device.sealed")
+}
+
+const DEVICE_AAD: &[u8] = b"termio device state v1";
+
+/// The newest `device.save` written.
+static DEVICE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// What `file` holds for `vault`; none when there is no file yet, or it is damaged or another vault's.
+fn read_device(vault: &Vault, file: &std::path::Path) -> Result<Option<Map<String, Value>>, String> {
+    match std::fs::read(file) {
+        Ok(sealed) => Ok(vault.unseal(&sealed, DEVICE_AAD).ok().and_then(|plain| serde_json::from_slice(&plain).ok())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn load_device(vault: &Vault, file: &std::path::Path) -> Result<Value, String> {
+    Ok(read_device(vault, file)?.map_or_else(|| json!({}), Value::Object))
+}
+
+fn save_device(vault: &Vault, file: &std::path::Path, state: &Value) -> Result<(), String> {
+    if !state.is_object() {
+        return Err("missing state".into());
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    let partial = file.with_extension("sealed.new");
+    {
+        use std::io::Write;
+        let mut out = std::fs::File::create(&partial).map_err(|error| error.to_string())?;
+        // On disk before it replaces the last one: a crash after the rename finds it whole.
+        out.write_all(&vault.seal(state.to_string().as_bytes(), DEVICE_AAD)).and_then(|()| out.sync_all()).map_err(|error| error.to_string())?;
+    }
+    std::fs::rename(&partial, file).map_err(|error| error.to_string())
+}
+
+/// Copies to `file`, once (a file this vault reads is the mark), what older versions saved in the
+/// vault: the `folders` and `commands` settings records and each host's `lastConnected`. The vault
+/// keeps them as they are for devices still on an older version; this one no longer writes them.
+fn migrate_device(vault: &Vault, file: &std::path::Path) -> Result<(), String> {
+    if read_device(vault, file)?.is_some() {
+        return Ok(());
+    }
+    let setting = |id: &str| vault.get(id).filter(|record| record.kind == "settings").map(|record| record.data.clone()).unwrap_or_default();
+    let (folders, commands) = (setting("folders"), setting("commands"));
+    let connected: Map<String, Value> = vault
+        .list("host")
+        .into_iter()
+        .filter_map(|host| Some((host.id.clone(), host.data.get("lastConnected").filter(|when| when.is_number())?.clone())))
+        .collect();
+    save_device(vault, file, &json!({ "folders": { "remote": folders["visits"], "local": folders["local"] }, "commands": commands["last"], "connected": connected }))
+}
+
 fn sync_settings(config: &R2Config) -> Value {
     json!({ "provider": if config.is_aws() { "s3" } else { "r2" }, "account": config.account, "bucket": config.bucket, "accessKey": config.access_key, "secretKey": config.secret_key, "endpoint": config.endpoint, "region": config.region, "name": config.name })
 }
@@ -1261,6 +1352,50 @@ mod tests {
         assert!(load_queue(&file).unwrap().is_empty(), "a damaged file restores nothing");
         save_queue(&file, "db", json!([{ "direction": "up", "remote": "/b", "local": "b" }])).unwrap();
         assert_eq!(load_queue(&file).unwrap().keys().collect::<Vec<_>>(), ["db"], "and saving starts it fresh");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_an_older_version_kept_in_the_vault_is_copied_to_the_device_once() {
+        let dir = std::env::temp_dir().join(format!("termio-device-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fast = termio_vault::KdfParams { memory_kib: 64, iterations: 1, parallelism: 1 };
+        let mut vault = Vault::create_with(&dir.join("vault.termio"), "pw", fast).unwrap();
+        let file = dir.join("vault.device.sealed");
+        let visits = json!({ "/srv/www": { "count": 3, "last": 10 } });
+        let local = json!({ "C:\\work": { "count": 1, "last": 5 } });
+        let folders = json!({ "visits": visits, "local": local });
+        vault.put("settings", Some("folders"), folders.clone()).unwrap();
+        vault.put("settings", Some("commands"), json!({ "last": { "lock": 100 } })).unwrap();
+        let web = vault.put("host", None, json!({ "name": "web", "address": "10.0.0.5", "lastConnected": 1234 })).unwrap();
+        let never = vault.put("host", None, json!({ "name": "never", "address": "10.0.0.6" })).unwrap();
+
+        migrate_device(&vault, &file).unwrap();
+        let expected = json!({ "folders": { "remote": visits, "local": local }, "commands": { "lock": 100 }, "connected": { web.id.clone(): 1234 } });
+        assert_eq!(load_device(&vault, &file).unwrap(), expected);
+        assert_eq!(vault.get("folders").map(|record| &record.data), Some(&folders), "devices on an older version keep their history");
+        assert_eq!(vault.get("commands").map(|record| &record.data), Some(&json!({ "last": { "lock": 100 } })));
+        assert!(!std::fs::read(&file).unwrap().windows(8).any(|bytes| bytes == b"/srv/www"), "sealed on disk");
+
+        // An older version on another device saves its history again: it does not come back over this device's.
+        vault.put("settings", Some("folders"), json!({ "visits": { "/old": { "count": 1, "last": 1 } } })).unwrap();
+        let mine = json!({ "folders": { "remote": { "/mine": { "count": 1, "last": 2 } } } });
+        save_device(&vault, &file, &mine).unwrap();
+        migrate_device(&vault, &file).unwrap();
+        assert_eq!(load_device(&vault, &file).unwrap(), mine);
+
+        // Editing a host here sends this device's stamp along: the vault keeps the one older versions show.
+        let saved = put(&mut vault, "host", Some(&web.id), json!({ "name": "web", "address": "10.0.0.5", "lastConnected": 5678 })).unwrap();
+        assert_eq!(saved.data["lastConnected"], 1234);
+        let saved = put(&mut vault, "host", Some(&never.id), json!({ "name": "never", "address": "10.0.0.6", "lastConnected": 5678 })).unwrap();
+        assert!(saved.data.get("lastConnected").is_none());
+
+        // A file left by a vault no longer at this path reads as nothing, and does not keep this one's history back.
+        let mut other = Vault::create_with(&dir.join("other.termio"), "pw", fast).unwrap();
+        other.put("settings", Some("commands"), json!({ "last": { "theirs": 7 } })).unwrap();
+        assert_eq!(load_device(&other, &file).unwrap(), json!({}), "another vault's key reads nothing");
+        migrate_device(&other, &file).unwrap();
+        assert_eq!(load_device(&other, &file).unwrap()["commands"], json!({ "theirs": 7 }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1355,6 +1490,16 @@ mod tests {
         assert!(call("vault.unlock", &json!({ "password": "wrong password" })).unwrap().is_err());
         ok("vault.unlock", json!({ "password": "long enough" }));
         assert_eq!(ok("records.list", json!({ "kind": "host" }))["records"][0]["data"]["name"], "production");
+
+        // Two vaults in one folder: each keeps its own device history, and copies its own out of its vault.
+        ok("device.save", json!({ "seq": 1, "state": { "commands": { "mine": 1 } } }));
+        use_path(dir.join("other.termio"));
+        ok("vault.create", json!({ "password": "long enough" }));
+        ok("records.put", json!({ "kind": "settings", "id": "commands", "data": { "last": { "theirs": 2 } } }));
+        assert_eq!(ok("device.load", json!({}))["state"]["commands"], json!({ "theirs": 2 }));
+        use_path(dir.join("vault.termio"));
+        ok("vault.unlock", json!({ "password": "long enough" }));
+        assert_eq!(ok("device.load", json!({}))["state"], json!({ "commands": { "mine": 1 } }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

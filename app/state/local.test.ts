@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareListings, listDrives, listLocal, localParent, localState, makeFolderAndOpen, moveAlone, navigateLocal, navigateRemote, resolveLocal, syncBlock, syncTarget, joinLocal, toggleLocalPane, WINDOWS_PATHS } from "./local";
@@ -81,11 +81,16 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("the local listing", () => {
   test("lists files with their size and time, and folders", () => {
+    const before = Math.floor(Date.now() / 1000);
     writeFileSync(join(dir, "notes.txt"), "hello");
-    utimesSync(join(dir, "notes.txt"), 1_700_000_000, 1_700_000_000);
+    const after = Math.ceil(Date.now() / 1000);
     mkdirSync(join(dir, "sub"));
     const entries = listLocal(dir);
-    expect(entries.find(entry => entry.name === "notes.txt")).toEqual({ name: "notes.txt", directory: false, size: 5, modified: 1_700_000_000 });
+    const notes = entries.find(entry => entry.name === "notes.txt")!;
+    expect({ ...notes, modified: 0 }).toEqual({ name: "notes.txt", directory: false, size: 5, modified: 0 });
+    // Seconds, as written: the file system may round its time by a second or two.
+    expect(notes.modified).toBeGreaterThanOrEqual(before - 2);
+    expect(notes.modified).toBeLessThanOrEqual(after + 2);
     expect(entries.find(entry => entry.name === "sub")?.directory).toBe(true);
   });
 });

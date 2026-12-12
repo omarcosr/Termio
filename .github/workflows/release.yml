@@ -144,6 +144,13 @@ jobs:
             --base-url "https://github.com/$repo/releases/download/$tag/" \
             --out dist/updates
           files=$(find dist/updates -type f ! -name latest.json)
-          gh release create "$tag" --repo "$repo" --draft --verify-tag --title "Termio $version" --generate-notes $files dist/release/windows/setup/*.exe
-          gh release upload "$tag" --repo "$repo" dist/updates/latest.json
-          gh release edit "$tag" --repo "$repo" --draft=false --latest
+          # `bun run release` may have published this tag already: the files signed here replace its
+          # own and fill in what it left out (the APK), the manifest still last.
+          if [ "$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)" = "false" ]; then
+            gh release upload "$tag" --repo "$repo" --clobber $files dist/release/windows/setup/*.exe
+            gh release upload "$tag" --repo "$repo" --clobber dist/updates/latest.json
+          else
+            gh release create "$tag" --repo "$repo" --draft --verify-tag --title "Termio $version" --generate-notes $files dist/release/windows/setup/*.exe
+            gh release upload "$tag" --repo "$repo" dist/updates/latest.json
+            gh release edit "$tag" --repo "$repo" --draft=false --latest
+          fi

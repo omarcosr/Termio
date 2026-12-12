@@ -1,6 +1,6 @@
-import { Column, Pressable, Row, Scroll, Text, viewport } from "@tarve/core";
-import { monitor, shownDetail, type MetricId, type MonitorOptions, type ServerStats } from "../state/monitor";
-import { ui, type SessionInfo } from "../state/store";
+import { Column, Pressable, Row, Scroll, Text, signal, toRaw, viewport, type Bindable, type Signal } from "@tarve/core";
+import { monitor, shownDetail, type MetricId, type MonitorOptions, type MonitorSettings, type ServerStats } from "../state/monitor";
+import { setSampleView, ui, type SessionInfo } from "../state/store";
 import { Glyph } from "../ui/icons";
 import { compact, Dialog, dialogWidth, DropLead, IconAction, InfoTip, mono, TextLine } from "../ui/kit";
 import { color, radius } from "../ui/tokens";
@@ -131,26 +131,82 @@ function tone(percent: number | undefined): string {
   return percent === undefined ? color.text : percent >= 90 ? color.danger : percent >= 75 ? color.warn : color.text;
 }
 
-function Meter({ percent, width }: { percent: number; width?: number }) {
-  const filled = Math.max(0, Math.min(100, percent));
+type Fill = `${number}%`;
+const meterFill = (percent: number): Fill => `${Math.max(0, Math.min(100, percent))}%`;
+const meterTone = (percent: number): string => (percent >= 90 ? color.danger : percent >= 75 ? color.warn : color.accent);
+
+function Meter({ fill, tone, width }: { fill: Bindable<Fill>; tone: Bindable<string>; width?: number }) {
   return (
     <Row flex={width ? undefined : 1} style={{ width, height: 4, radius: 2, overflow: "hidden", background: color.line, alignSelf: "center" }}>
-      <Row style={{ width: `${filled}%`, height: "100%", background: percent >= 90 ? color.danger : percent >= 75 ? color.warn : color.accent }} />
+      <Row style={{ width: fill, height: "100%", background: tone }} />
     </Row>
   );
 }
 
-/** The server's resources in the status bar, or over or under a terminal: the chosen metrics of its last sample, dimmed while it is not connected. */
-export function ResourceBar({ info, place }: { info: SessionInfo; place: "status" | "top" | "bottom" }) {
-  const settings = monitor.settings;
-  const stats = info.stats;
-  if (!info.host || !settings.enabled || !stats) return null;
-  const items = settings.metrics.flatMap(metric => {
+/** One metric on a bar: its value, colours and meter, bound to the nodes that show them. */
+interface Cell {
+  value: Signal<string>;
+  tone: Signal<string>;
+  fill: Signal<Fill>;
+  meter: Signal<string>;
+}
+
+/** A session's bar as last drawn: what it holds, and the cells a sample with the same metrics updates in place. */
+interface Bar {
+  shape: string;
+  cells: Map<MetricId, Cell>;
+}
+
+const bars = new WeakMap<SessionInfo, Bar>();
+
+function barItems(stats: ServerStats, settings: MonitorSettings) {
+  return settings.enabled ? settings.metrics.flatMap(metric => {
     const view = metricView(metric, stats, settings.options);
     return view ? [{ metric, view }] : [];
-  });
-  if (!items.length) return null;
+  }) : [];
+}
+
+/** What decides the bar's nodes: a sample that keeps it only changes their texts and colours. */
+function shapeOf(items: ReturnType<typeof barItems>, narrow: boolean): string {
+  return `${narrow}|${items.map(({ metric, view }) => `${metric}:${view.label}:${view.percent !== undefined}`).join(",")}`;
+}
+
+function fillCells(bar: Bar, items: ReturnType<typeof barItems>): void {
+  for (const { metric, view } of items) {
+    let cell = bar.cells.get(metric);
+    if (!cell) bar.cells.set(metric, cell = { value: signal(""), tone: signal(""), fill: signal<Fill>("0%"), meter: signal("") });
+    cell.value.value = view.value;
+    cell.tone.value = tone(view.percent);
+    if (view.percent !== undefined) {
+      cell.fill.value = meterFill(view.percent);
+      cell.meter.value = meterTone(view.percent);
+    }
+  }
+}
+
+// A session with no bar drawn has nothing on screen to update: its bar reads the sample when it shows.
+setSampleView((info, stats) => {
+  const bar = bars.get(toRaw(info));
+  if (!bar) return true;
+  const items = barItems(stats, monitor.settings);
+  if (shapeOf(items, compact()) !== bar.shape) return false;
+  fillCells(bar, items);
+  return true;
+});
+
+/** The server's resources in the status bar, or over or under a terminal: the chosen metrics of its last sample, dimmed while it is not connected. */
+export function ResourceBar({ info, place }: { info: SessionInfo; place: "status" | "top" | "bottom" }) {
+  const stats = info.stats;
+  if (!info.host || !stats) return null;
+  const items = barItems(stats, monitor.settings);
   const narrow = compact();
+  const raw = toRaw(info);
+  let bar = bars.get(raw);
+  if (!bar) bars.set(raw, bar = { shape: "", cells: new Map() });
+  bar.shape = shapeOf(items, narrow);
+  fillCells(bar, items);
+  if (!items.length) return null;
+  const cells = bar.cells;
   const gap = narrow ? 10 : 16;
   return (
     <Pressable
@@ -168,13 +224,16 @@ export function ResourceBar({ info, place }: { info: SessionInfo; place: "status
       }}
     >
       <DropLead />
-      {items.map(({ metric, view }) => (
-        <TextLine key={metric} height={22} gap={5} style={{ shrink: 0 }}>
-          {view.label ? <Text size={11.5} color={color.faint} style={{ whiteSpace: "nowrap" }}>{view.label}</Text> : null}
-          <Text size={11.5} color={tone(view.percent)} style={{ ...mono, whiteSpace: "nowrap" }}>{view.value}</Text>
-          {view.percent !== undefined && !narrow ? <Meter percent={view.percent} width={28} /> : null}
-        </TextLine>
-      ))}
+      {items.map(({ metric, view }) => {
+        const cell = cells.get(metric)!;
+        return (
+          <TextLine key={metric} height={22} gap={5} style={{ shrink: 0 }}>
+            {view.label ? <Text size={11.5} color={color.faint} style={{ whiteSpace: "nowrap" }}>{view.label}</Text> : null}
+            <Text size={11.5} style={{ ...mono, whiteSpace: "nowrap", foreground: cell.tone }}>{cell.value}</Text>
+            {view.percent !== undefined && !narrow ? <Meter fill={cell.fill} tone={cell.meter} width={28} /> : null}
+          </TextLine>
+        );
+      })}
     </Pressable>
   );
 }
@@ -208,7 +267,7 @@ function Line({ label, value, percent }: { label: string; value: string; percent
   return (
     <TextLine height={26} size={12.5} gap={12}>
       <Text size={12.5} color={color.muted} style={{ width: 150, shrink: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>{label}</Text>
-      {percent !== undefined ? <Meter percent={percent} /> : <Row flex={1} />}
+      {percent !== undefined ? <Meter fill={meterFill(percent)} tone={meterTone(percent)} /> : <Row flex={1} />}
       <Text size={12.5} color={tone(percent)} style={{ ...mono, whiteSpace: "nowrap", shrink: 0 }}>{value}</Text>
     </TextLine>
   );
@@ -302,7 +361,7 @@ export function ServerStatsDetail() {
         <Row align="center" gap={10} style={{ height: 58, shrink: 0, padding: { left: gutter, right: 14 }, borderColor: color.line, borderWidth: { bottom: 1 } }}>
           <Glyph name="activity" size={17} color={color.accent} />
           <Text size={16} weight={650} color={color.text} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{host ? `${t("Server resources")} · ${host.data.name}` : t("Server resources")}</Text>
-          <IconAction icon="x" label={t("Close")} onClick={close} />
+          <IconAction id="stats-close" icon="x" label={t("Close")} onClick={close} />
         </Row>
         {info && info.status !== "connected" ? <Text size={12} color={color.faint} style={{ padding: { left: gutter, right: gutter, top: 12 } }}>{t("The last sample before the link was lost.")}</Text> : null}
         <Scroll flex={1} style={{ minHeight: 0 }}>

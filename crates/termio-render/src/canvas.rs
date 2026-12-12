@@ -106,6 +106,56 @@ impl TextContrast {
     }
 }
 
+/// Skia's correction of grey text coverage, which Android applies to all its text: coverage is
+/// adjusted per text luminance so that mixing it straight in sRGB looks like mixing in a space of
+/// exponent `gamma` against a background guessed as the text's inverse. Without it light text on
+/// a dark background reads thin and dark text on a light one smudged.
+#[derive(Debug)]
+pub struct MaskGamma {
+    /// Coverage corrections for eight text luminance steps.
+    tables: [[u8; 256]; 8],
+    gamma: f32,
+}
+
+impl MaskGamma {
+    /// Android builds Skia with a gamma of 1.4 and no contrast (SK_GAMMA_EXPONENT, SK_GAMMA_CONTRAST).
+    pub fn android() -> &'static Self {
+        static ANDROID: std::sync::OnceLock<MaskGamma> = std::sync::OnceLock::new();
+        ANDROID.get_or_init(|| Self::new(1.4, 0.0))
+    }
+
+    fn new(gamma: f32, contrast: f32) -> Self {
+        let mut tables = [[0u8; 256]; 8];
+        for (step, table) in tables.iter_mut().enumerate() {
+            // Three bits of luminance spread over 0..=255, as Skia keys its tables.
+            let text = (step << 5 | step << 2 | step >> 1) as f32 / 255.0;
+            let background = 1.0 - text;
+            let (linear_text, linear_background) = (text.powf(gamma), background.powf(gamma));
+            let contrast = contrast * linear_background;
+            for (coverage, slot) in table.iter_mut().enumerate() {
+                let a = coverage as f32 / 255.0;
+                let a = a + (1.0 - a) * contrast * a;
+                let wanted = (linear_text * a + linear_background * (1.0 - a)).powf(1.0 / gamma);
+                *slot = ((wanted - background) / (text - background) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        Self { tables, gamma }
+    }
+
+    /// The coverage correction for text of `color`, by its luminance.
+    fn table(&self, color: Rgb) -> &[u8; 256] {
+        let luma = |channel: u8| (channel as f32 / 255.0).powf(self.gamma);
+        let luminance = (0.2126 * luma(color.0) + 0.7152 * luma(color.1) + 0.0722 * luma(color.2)).powf(1.0 / self.gamma);
+        &self.tables[((luminance * 255.0).round() as usize >> 5).min(7)]
+    }
+}
+
+/// `ink` over `under` at coverage `a`, mixed straight in sRGB.
+fn mix_srgb(ink: u8, under: u8, a: u8) -> u8 {
+    let a = a as u32;
+    ((ink as u32 * a + under as u32 * (255 - a) + 127) / 255) as u8
+}
+
 /// sRGB byte → linear light in 12 bits, and linear light (12 bits) → sRGB byte.
 fn gamma_tables() -> &'static ([u16; 256], [u8; 4096]) {
     static TABLES: std::sync::OnceLock<([u16; 256], [u8; 4096])> = std::sync::OnceLock::new();
@@ -172,22 +222,29 @@ impl Canvas {
         }
     }
 
-    /// Blends an 8-bit coverage mask in `color`; `glyph` is the box the mask covers.
-    /// Blends an 8-bit coverage mask of `color` into the canvas, clipped to `clip`.
-    pub fn draw_mask(&mut self, glyph: Rect, mask: &[u8], color: Rgb, clip: Rect) {
+    /// Blends an 8-bit coverage mask of `color` into the canvas, clipped to `clip`; `glyph` is the
+    /// box the mask covers. With `gamma` the coverage is corrected for the colour and mixed
+    /// straight in sRGB, as Android draws text; without, it is mixed in linear light.
+    pub fn draw_mask(&mut self, glyph: Rect, mask: &[u8], color: Rgb, clip: Rect, gamma: Option<&MaskGamma>) {
         let area = glyph.intersect(clip).intersect(self.bounds());
         if area.is_empty() || mask.len() < glyph.w as usize * glyph.h as usize {
             return;
         }
+        let table = gamma.map(|gamma| gamma.table(color));
         let stride = self.width as usize * 4;
         for py in area.y..area.y + area.h {
             let source = (py - glyph.y) as usize * glyph.w as usize + (area.x - glyph.x) as usize;
             let target = py as usize * stride + area.x as usize * 4;
             let row = &mut self.pixels[target..target + area.w as usize * 4];
             for (pixel, &coverage) in row.as_chunks_mut::<4>().0.iter_mut().zip(&mask[source..source + area.w as usize]) {
-                match coverage {
+                match table.map_or(coverage, |table| table[coverage as usize]) {
                     0 => {}
                     255 => pixel[..3].copy_from_slice(&[color.2, color.1, color.0]),
+                    coverage if table.is_some() => {
+                        pixel[0] = mix_srgb(color.2, pixel[0], coverage);
+                        pixel[1] = mix_srgb(color.1, pixel[1], coverage);
+                        pixel[2] = mix_srgb(color.0, pixel[2], coverage);
+                    }
                     _ => {
                         // Blend in linear light. Mixing sRGB values directly makes antialiased
                         // edges too dark for light text on a dark background: strokes look thin
@@ -224,10 +281,7 @@ impl Canvas {
                     Some(contrast) => contrast.blend(ink, under, a, k),
                     // Straight sRGB mixing, as GDI does: linear-light mixing makes light strokes
                     // swell and look bold and smeared.
-                    None => {
-                        let a = a as u32;
-                        ((ink as u32 * a + under as u32 * (255 - a) + 127) / 255) as u8
-                    }
+                    None => mix_srgb(ink, under, a),
                 },
             }
         };
@@ -314,10 +368,37 @@ mod tests {
         canvas.fill_rect(Rect::new(-2, -2, 4, 3), Rgb(10, 20, 30));
         assert_eq!(&canvas.pixels()[..4], &[30, 20, 10, 255]);
         assert_eq!(&canvas.pixels()[8..12], &[255, 255, 255, 255]);
-        canvas.draw_mask(Rect::new(3, 1, 4, 4), &[255; 16], Rgb(1, 2, 3), canvas.bounds());
+        canvas.draw_mask(Rect::new(3, 1, 4, 4), &[255; 16], Rgb(1, 2, 3), canvas.bounds(), None);
         assert_eq!(&canvas.pixels()[28..32], &[3, 2, 1, 255]);
-        canvas.draw_mask(Rect::new(0, 0, 1, 1), &[128], Rgb(0, 0, 0), canvas.bounds());
+        canvas.draw_mask(Rect::new(0, 0, 1, 1), &[128], Rgb(0, 0, 0), canvas.bounds(), None);
         // Half coverage blends in linear light: half of (30, 20, 10) is brighter than 15, 10, 5.
         assert_eq!(&canvas.pixels()[..4], &[19, 11, 5, 255]);
+    }
+
+    fn mask_over(under: Rgb, ink: Rgb, coverage: u8, gamma: Option<&MaskGamma>) -> u8 {
+        let mut canvas = Canvas::new(1, 1);
+        canvas.fill_rect(canvas.bounds(), under);
+        canvas.draw_mask(canvas.bounds(), &[coverage], ink, canvas.bounds(), gamma);
+        canvas.pixels()[1]
+    }
+
+    #[test]
+    fn android_text_gamma_lifts_light_edges_and_thins_dark_ones() {
+        let android = MaskGamma::android();
+        let (white, black) = (Rgb(255, 255, 255), Rgb(0, 0, 0));
+        for coverage in [0u8, 255] {
+            assert_eq!(mask_over(black, white, coverage, Some(android)), coverage, "no coverage and full coverage stay exact");
+            assert_eq!(mask_over(white, black, coverage, Some(android)), 255 - coverage);
+        }
+        let plain = mix_srgb(255, 0, 128);
+        // Light text on dark: edges brighter than a plain mix, so strokes keep their weight, yet
+        // short of the linear-light mix that swells them.
+        let light = mask_over(black, white, 128, Some(android));
+        assert!(light > plain && light < mask_over(black, white, 128, None), "{light}");
+        // Dark text on light: edges lighter than a plain mix, so strokes do not smudge.
+        let dark = mask_over(white, black, 128, Some(android));
+        assert!(dark > 255 - plain, "{dark}");
+        let ramp: Vec<u8> = (0..=255).map(|coverage| mask_over(black, white, coverage, Some(android))).collect();
+        assert!(ramp.windows(2).all(|pair| pair[0] <= pair[1]), "more coverage never draws less");
     }
 }

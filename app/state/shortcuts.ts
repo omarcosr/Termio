@@ -148,7 +148,7 @@ export type ReservedKey = "terminal-copy" | "terminal-paste" | "files-select-all
  */
 const RESERVED: readonly { id: ReservedKey; label: () => string; keys: string[] }[] = [
   { id: "terminal-copy", label: () => t("Copy in the terminal"), keys: ["Ctrl+Shift+C"] },
-  { id: "terminal-paste", label: () => t("Paste in the terminal"), keys: ["Ctrl+Shift+V"] },
+  { id: "terminal-paste", label: () => t("Paste in the terminal"), keys: ["Ctrl+Shift+V", "Ctrl+V"] },
   { id: "files-select-all", label: () => t("Select all files"), keys: ["Ctrl+A", "Meta+A"] },
   { id: "files-copy", label: () => t("Copy file paths"), keys: ["Ctrl+C", "Meta+C"] },
   { id: "files-filter", label: () => t("Filter the file list"), keys: ["Ctrl+F", "Meta+F"] },

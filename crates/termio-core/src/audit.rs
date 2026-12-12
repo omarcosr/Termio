@@ -383,7 +383,15 @@ struct Findings(Vec<Finding>);
 
 impl Findings {
     fn add(&mut self, category: &'static str, severity: Severity, id: &str, title: Msg) -> &mut Finding {
-        self.0.push(Finding { id: format!("{category}.{id}"), category, source: "rule", severity, title, detail: Msg::default(), evidence: String::new(), fix: Msg::default() });
+        // One check can find the same thing twice (a port on 0.0.0.0 and on ::, two open sockets): the UI tells findings apart by id.
+        let base = format!("{category}.{id}");
+        let mut id = base.clone();
+        let mut copy = 1;
+        while self.0.iter().any(|finding| finding.id == id) {
+            copy += 1;
+            id = format!("{base}#{copy}");
+        }
+        self.0.push(Finding { id, category, source: "rule", severity, title, detail: Msg::default(), evidence: String::new(), fix: Msg::default() });
         self.0.last_mut().expect("just pushed")
     }
 }
@@ -1845,6 +1853,15 @@ mod tests {
         assert!(!ids.contains(&"ssh.passwordauthentication"), "a Match block does not count");
         assert!(!ids.contains(&"network.port-tcp-5432"), "localhost only");
         assert_eq!(report["findings"][0]["severity"], "critical");
+    }
+
+    #[test]
+    fn a_port_open_on_both_address_families_gives_two_findings_with_their_own_ids() {
+        let output = "@@base.meta\nroot=1\nuser=root\nnow=100\n@@network.listen\ntcp LISTEN 0 128 0.0.0.0:6379 0.0.0.0:* users:((\"redis-server\",pid=1,fd=6))\ntcp LISTEN 0 128 [::]:6379 [::]:* users:((\"redis-server\",pid=1,fd=7))\n@@end\n";
+        let report = analyze(output, &options(&["network"]), None, &|_| {});
+        let ports: Vec<&str> = report["findings"].as_array().unwrap().iter().map(|finding| finding["id"].as_str().unwrap()).filter(|id| id.starts_with("network.port-tcp-6379")).collect();
+        assert_eq!(ports.len(), 2, "{ports:?}");
+        assert_ne!(ports[0], ports[1]);
     }
 
     /// `TERMIO_AUDIT_SCRIPT=<file> cargo test -p termio-core print_script -- --ignored` writes the

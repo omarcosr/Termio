@@ -8,12 +8,13 @@ import { plural, setLanguage, t, type Key, type LanguageChoice } from "../i18n";
 import type { Message } from "../i18n/messages";
 import { loadNameFilters } from "./filters";
 import { loadCommandUse } from "./commands";
+import { connected, device, noteConnected, withConnected } from "./device";
 import { loadFolderHistory, noteFolder } from "./folderHistory";
 import { loadShortcuts } from "./shortcuts";
-import { loadMonitorSettings, parseStats, type ServerStats } from "./monitor";
+import { loadMonitorSettings, monitor, parseStats, type ServerStats } from "./monitor";
 import { openStartFolder } from "./folders";
 import { appendLog, logLine, type SftpLogLine } from "./sftpLog";
-import { keepAlive, openExternal, secureStore, toast as showToast, type KeepAlive, clipboard, store } from "@tarve/core";
+import { keepAlive, openExternal, secureStore, toast as showToast, type KeepAlive, clipboard, signal, store, toRaw, type Signal } from "@tarve/core";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -87,6 +88,11 @@ export interface SessionInfo {
   latency?: number;
   /** `agent`: resumable, over QUIC; `ssh`: a plain SSH channel. */
   transport?: "agent" | "ssh";
+  /**
+   * Why the session runs over plain SSH instead of the agent; `install`: installing the agent
+   * fixes it. `seen` is the host's install (its `at`) known then, so a later one tells apart.
+   */
+  agent?: { reason: string; install: boolean; seen?: number };
   forwards: { label: string; ok: boolean; message?: string }[];
   /** The server's last resource sample; kept through a reconnect. */
   stats?: ServerStats;
@@ -228,6 +234,8 @@ export const ui = store({
   active: "home" as "home" | number,
   editingSnippet: undefined as { id?: string; data: SnippetData } | undefined,
   prompts: [] as HostKeyPrompt[],
+  /** A paste the core held back for the user to confirm: its line breaks would run it line by line. */
+  heldPaste: undefined as { session: number; text: string } | undefined,
   sync: { configured: false, state: "idle" as "idle" | "running" | "done" | "error", message: undefined as string | undefined, at: 0 },
   /** The buckets the vault syncs with, by provider: each holds the whole vault, a backup of the other. */
   syncTargets: {} as Partial<Record<SyncProvider, SyncSettings>>,
@@ -450,6 +458,7 @@ export function loadStatus(): void {
     ui.phase = "ready";
     loadAppearance();
     reload();
+    loadDevice();
   } else {
     ui.phase = status.exists ? "locked" : "create";
   }
@@ -500,27 +509,29 @@ function enterVault(): void {
   const status = core().call<{ syncConfigured: boolean }>({ op: "vault.status" });
   ui.sync.configured = status.syncConfigured;
   reload();
+  loadDevice();
 }
 
 export function lockVault(): void {
   for (const tab of [...ui.tabs]) closeTab(tab.id);
+  // Sealed with the vault's key: written before the key goes.
+  device.flush();
+  device.forget();
   core().call({ op: "vault.lock" });
   openedWith = undefined;
-  Object.assign(ui, { phase: "locked", hosts: [], keys: [], known: [], editing: undefined, active: "home", prompts: [], audits: {}, auditRuns: {}, auditOpen: undefined });
+  Object.assign(ui, { phase: "locked", hosts: [], keys: [], known: [], editing: undefined, active: "home", prompts: [], heldPaste: undefined, audits: {}, auditRuns: {}, auditOpen: undefined });
   render();
 }
 
 export function reload(): void {
   const list = <T,>(kind: string) => core().call<{ records: VaultRecord<T>[] }>({ op: "records.list", kind }).records;
-  ui.hosts = list<HostData>("host");
+  ui.hosts = withConnected(list<HostData>("host"));
   ui.keys = list<KeyData>("key");
   ui.known = list<KnownHostData>("known_host");
   ui.snippets = list<SnippetData>("snippet");
   loadAudit(list);
   loadTransferSettings(list);
   loadNameFilters(list);
-  loadCommandUse(list);
-  loadFolderHistory(list);
   loadShortcuts(list);
   loadMonitorSettings(list);
   const targets = core().call<Record<SyncProvider, VaultRecord<SyncSettings> | null>>({ op: "sync.settings" });
@@ -530,6 +541,20 @@ export function reload(): void {
     if (data) ui.syncTargets[provider] = data;
   }
   render();
+}
+
+/**
+ * Reads what this device keeps apart from the vault (device.ts) once the vault is open, off the UI
+ * thread; a failed read is tried again on the next change.
+ */
+function loadDevice(): void {
+  void device.load(saved => {
+    loadFolderHistory(saved.folders);
+    loadCommandUse(saved.commands);
+    connected.last = { ...saved.connected };
+    ui.hosts = withConnected(ui.hosts);
+    render();
+  });
 }
 
 // --- Hosts ---------------------------------------------------------------------------------
@@ -671,9 +696,8 @@ function newSession(host: VaultRecord<HostData> | undefined): number | undefined
   }
   ui.sessions[opened.id] = { session: opened.id, title: host?.data.name ?? "Local", host: host?.id, status: host ? "connecting" : "connected", forwards: [] };
   if (host) {
-    const stamped = { ...host.data, lastConnected: Date.now() };
-    core().callAsync({ op: "records.put", kind: "host", id: host.id, data: stamped }).catch(() => { /* the stamp is cosmetic */ });
-    ui.hosts = ui.hosts.map(record => record.id === host.id ? { ...record, data: stamped } : record);
+    noteConnected(host.id);
+    ui.hosts = withConnected(ui.hosts);
   }
   return opened.id;
 }
@@ -734,6 +758,7 @@ function endSession(session: number): void {
   try { core().call({ op: "session.close", id: session }); } catch { /* already gone */ }
   delete ui.sessions[session];
   ui.prompts = ui.prompts.filter(prompt => prompt.session !== session);
+  if (ui.heldPaste?.session === session) ui.heldPaste = undefined;
 }
 
 /** Closes one pane; the tab goes with its last pane. */
@@ -2188,6 +2213,32 @@ function sessionOf(event: CoreEvent): SessionInfo | undefined {
   return typeof event.session === "number" ? ui.sessions[event.session] : undefined;
 }
 
+/** How a round trip reads in the status bar: quick, slow or bad. */
+export function latencyTone(ms: number): "ok" | "warn" | "danger" {
+  return ms < 80 ? "ok" : ms < 250 ? "warn" : "danger";
+}
+
+const latencyTexts = new WeakMap<SessionInfo, Signal<string>>();
+/**
+ * A session's last round trip as the status bar prints it. Bound to the text, so a sample, one per
+ * keystroke over the agent, changes that text alone instead of rendering the app.
+ */
+export function latencyText(info: SessionInfo): Signal<string> {
+  const raw = toRaw(info);
+  let text = latencyTexts.get(raw);
+  if (!text) latencyTexts.set(raw, text = signal(raw.latency === undefined ? "" : `${raw.latency} ms`));
+  return text;
+}
+
+/**
+ * Shows a server sample in place, through the resource bar's own signals; false when the bar has
+ * to draw again for it (other metrics to show). Set by the resource bar.
+ */
+let showSample: (info: SessionInfo, stats: ServerStats) => boolean = () => false;
+export function setSampleView(show: typeof showSample): void {
+  showSample = show;
+}
+
 /** Applies core events to the state until the returned function is called. */
 export function listen(): () => void {
   return onCoreEvent(event => {
@@ -2205,12 +2256,14 @@ export function listen(): () => void {
         info.status = "closed";
         info.reason = typeof event.reason === "string" ? event.reason : undefined;
         ui.prompts = ui.prompts.filter(prompt => prompt.session !== info.session);
+        if (ui.heldPaste?.session === info.session) ui.heldPaste = undefined;
         break;
       }
       case "session.title": {
+        // Through the store: only a title that changed renders, and only when a view shows it.
         const info = sessionOf(event);
         if (info && typeof event.title === "string" && event.title) info.title = shortTitle(event.title);
-        break;
+        return;
       }
       case "session.size": {
         const info = sessionOf(event);
@@ -2221,14 +2274,28 @@ export function listen(): () => void {
         const info = sessionOf(event);
         if (!info) return;
         const detail = String(event.detail ?? "");
-        if (event.kind === "latency") info.latency = Number(detail);
-        else if (event.kind === "transport") info.transport = detail === "agent" ? "agent" : "ssh";
-        // Why the agent is not in use: the status bar's "make this session resumable" chip already says it.
-        else if (event.kind === "agent") return;
-        else if (event.kind === "reconnect") info.reason = detail;
+        if (event.kind === "latency") {
+          const ms = Number(detail);
+          latencyText(info).value = `${ms} ms`;
+          // The text follows through its signal: only a first sample or another tone draws the bar again.
+          if (info.latency !== undefined && latencyTone(info.latency) === latencyTone(ms)) {
+            toRaw(info).latency = ms;
+            return;
+          }
+          info.latency = ms;
+        } else if (event.kind === "transport") info.transport = detail === "agent" ? "agent" : "ssh";
+        else if (event.kind === "agent" || event.kind === "agent.missing") {
+          const install = info.host ? ui.agentInstall[info.host] : undefined;
+          info.agent = { reason: detail, install: event.kind === "agent.missing", seen: install?.state === "done" ? install.at : undefined };
+        } else if (event.kind === "reconnect") info.reason = detail;
         else if (event.kind === "stats") {
           const stats = parseStats(detail);
           if (!stats) return;
+          // The open detail dialog reads the sample as a whole; the bar can take one in place.
+          if (info.stats && info.statsUnavailable === undefined && monitor.detail !== info.session && showSample(info, stats)) {
+            toRaw(info).stats = stats;
+            return;
+          }
           info.stats = stats;
           info.statsUnavailable = undefined;
         } else if (event.kind === "stats.unavailable") {
@@ -2337,8 +2404,15 @@ export function listen(): () => void {
       case "clipboard.paste": {
         const session = event.session;
         if (session === undefined) return;
-        clipboard.readText().then(text => { if (text) core().text(session, text); }, () => toast(t("Could not reach the clipboard"), "error"));
+        // A paste with line breaks the program would run line by line comes back as `session.pasteHeld`.
+        clipboard.readText().then(text => { if (text) core().call({ op: "session.paste", id: session, text }); }, () => toast(t("Could not reach the clipboard"), "error"));
         return;
+      }
+      case "session.pasteHeld": {
+        const info = sessionOf(event);
+        if (!info) return;
+        ui.heldPaste = { session: info.session, text: String(event.text ?? "") };
+        break;
       }
       case "session.error":
       case "surface.error":
@@ -2361,6 +2435,10 @@ export interface Appearance {
   theme: string;
   cursor: "block" | "beam" | "underline";
   padding: number;
+  /** The right button copies a selection and pastes without one; missing is on. */
+  rightButtonClipboard?: boolean;
+  /** Plain Ctrl+C copies a selection and Ctrl+V pastes; missing is on. Off, both go to the program. */
+  ctrlClipboard?: boolean;
   /** The program a new local tab runs; empty for the system default. */
   shell: string;
   /** The vault's side menu shows icons only. */
@@ -2471,6 +2549,20 @@ export interface AgentInstall {
   state: "checking" | "uploading" | "done" | "error";
   message: string;
   at: number;
+}
+
+/**
+ * What a plain-SSH session's agent chip offers: an install in progress or failed; `reconnect`
+ * once one finished after the session chose SSH; `unavailable` when the agent is installed but
+ * cannot be used (UDP blocked, a jump host), which no install fixes; else `offer` an install.
+ */
+export function agentChip(hostId: string, session: number): "running" | "error" | "reconnect" | "unavailable" | "offer" {
+  const install = ui.agentInstall[hostId];
+  const fallback = ui.sessions[session]?.agent;
+  if (install?.state === "checking" || install?.state === "uploading") return "running";
+  if (install?.state === "error") return "error";
+  if (install?.state === "done" && install.at !== fallback?.seen) return "reconnect";
+  return fallback && !fallback.install ? "unavailable" : "offer";
 }
 
 export function installAgent(hostId: string): void {
@@ -2611,6 +2703,7 @@ export function closeTermSearch(): void {
   clearTimeout(termSearchTimer);
   const search = ui.termSearch;
   ui.termSearch = undefined;
-  if (search) attempt(() => core().call({ op: "session.searchClear", id: search.session }));
+  // Off the UI thread: the session's lock may be held by a burst of output.
+  if (search) core().callAsync({ op: "session.searchClear", id: search.session }).catch(() => { /* the session is gone, and its highlight */ });
   render();
 }

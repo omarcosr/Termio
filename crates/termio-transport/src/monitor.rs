@@ -433,7 +433,7 @@ fn bsd(files: &Files) -> Sample {
     }
     let ticks = |key: &str| sysctl.get(key).map(|value| numbers::<u64>(value));
     let cpu = ticks("kern.cp_time").and_then(|ticks| CpuTimes::bsd(&ticks));
-    let cores = ticks("kern.cp_times").map(|ticks| ticks.chunks_exact(5).filter_map(CpuTimes::bsd).collect()).unwrap_or_default();
+    let cores = ticks("kern.cp_times").map(|ticks| ticks.as_chunks::<5>().0.iter().filter_map(|core| CpuTimes::bsd(core)).collect()).unwrap_or_default();
     // Darwin has no tick counters: iostat reports the share of its last second instead.
     if let [user, system, idle, ..] = numbers::<f64>(text(files, "iostat"))[..] {
         object(&mut fields, "cpu").extend([("usage".to_owned(), json!(tenth(100.0 - idle))), ("user".to_owned(), json!(user)), ("system".to_owned(), json!(system))]);

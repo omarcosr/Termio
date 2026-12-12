@@ -1,9 +1,9 @@
-import { Input, Pressable, Row, Scroll, Surface, Text, type SurfaceEvent, clipboard } from "@tarve/core";
-import { dispatchCoreEvent } from "../core/events";
-import { SURFACE_KIND, core, type KeyInput, type Modifiers, type PointerPhase } from "../core/plugin";
+import { Column, Input, Pressable, Row, Scroll, Surface, Text, type SurfaceEvent, clipboard } from "@tarve/core";
+import { dispatchCoreEvent, onCoreEvent } from "../core/events";
+import { SURFACE_KIND, app, core, onAppEvent, type KeyInput, type Modifiers, type PointerInput, type PointerPhase } from "../core/plugin";
 import { dialogs, previewAppearance, refresh, saveAppearance, toast, ui } from "../state/store";
 import { Glyph } from "../ui/icons";
-import { mono, touch } from "../ui/kit";
+import { Action, Dialog, Hint, dialogWidth, mono, touch } from "../ui/kit";
 import { color, radius, shadow } from "../ui/tokens";
 import { t } from "../i18n";
 
@@ -43,9 +43,13 @@ function sendKey(session: number, key: string, mods: Modifiers = NO_MODIFIERS): 
   }
 }
 
-/** Text the soft keyboard typed. A latched Ctrl or Alt turns its first character into a chord. */
-function typeText(session: number, text: string): void {
-  if (!text) return;
+/**
+ * Text the soft keyboard typed. A latched Ctrl or Alt turns its first character into a chord.
+ * The keyboard's clipboard paste arrives here too (TarveActivity.dispatchKeyEvent): lines with
+ * text are a paste, bracketed or confirmed as one, where a lone line break is Enter.
+ */
+export function typeText(session: number, text: string): void {
+  if (!text || keysCovered()) return;
   clearSelection(session);
   if (latched.ctrl || latched.alt) {
     const [first, ...rest] = Array.from(text);
@@ -53,19 +57,34 @@ function typeText(session: number, text: string): void {
     text = rest.join("");
     if (!text) return;
   }
-  core().text(session, text.replace(/\r?\n/g, "\r"));
+  if (/[\r\n]/.test(text) && /[^\r\n]/.test(text)) core().call({ op: "session.paste", id: session, text });
+  else core().text(session, text.replace(/\r?\n/g, "\r"));
 }
 
 /**
  * A key event of the hidden field. Printable keys are skipped: the field reports what they typed
- * (with suggestions and pastes) through onChange. Returns true when the key went to the session.
+ * (with suggestions and pastes) through onChange.
  */
-export function imeKey(session: number, event: KeyInput): boolean {
+export function imeKey(session: number, event: KeyInput): void {
   const printable = Array.from(event.key).length === 1 && !event.ctrlKey && !event.metaKey;
-  if (printable) return false;
-  if (event.phase === "up") return false;
+  if (printable || event.phase === "up" || keysCovered()) return;
   sendKey(session, event.key, event);
-  return true;
+}
+
+/** Android's key repeat: a held key of the row goes again every 50 ms once its long press fires. */
+const KEY_REPEAT_MS = 50;
+let repeating: ReturnType<typeof setInterval> | undefined;
+
+/** A key of the extra row held down: `send` now and again until the finger lifts (`releaseKey`). */
+export function holdKey(send: () => void): void {
+  releaseKey();
+  send();
+  repeating = setInterval(send, KEY_REPEAT_MS);
+}
+
+export function releaseKey(): void {
+  if (repeating !== undefined) clearInterval(repeating);
+  repeating = undefined;
 }
 
 /** Two fingers pinching over a terminal change the font size, saved when they lift. */
@@ -119,7 +138,7 @@ export function SoftKeyboard({ session }: { session: number }) {
       <Input
         id={imeNodeId(session)}
         value=""
-        onChange={text => { typeText(session, text); refresh(); }}
+        onChange={text => typeText(session, text)}
         style={{ position: "absolute", left: 0, top: 0, width: 1, height: 1, opacity: 0 }}
       />
       <Pressable
@@ -154,6 +173,7 @@ export function SoftKeyboard({ session }: { session: number }) {
                     sendKey(session, item.key);
                   }
                 }}
+                onLongPress={item.latch ? undefined : () => holdKey(() => sendKey(session, item.key))}
                 control={{ role: "button", label: item.label, ...(item.latch ? { selected: on } : {}) }}
                 style={{ height: 30, minWidth: 40, padding: { left: 10, right: 10 }, align: "center", justify: "center", radius: radius.control, background: on ? color.accentSoft : color.raised, borderColor: on ? color.accent : color.line, borderWidth: 1 }}
               >
@@ -187,6 +207,8 @@ interface Selection {
   start: { x: number; y: number };
   end: { x: number; y: number };
   cell: { w: number; h: number };
+  /** After a handle's drag: the end that handle marks now, the other one once it went past it. */
+  dragged?: "start" | "end";
 }
 
 /** Each pane's touch selection while its handles and actions show. */
@@ -195,12 +217,12 @@ export const selections = new Map<number, Selection>();
 type Point = { x: number; y: number };
 
 /** Runs a selection action in the core and keeps what it reports, in layout pixels. */
-function select(session: number, action: string, args: Record<string, Point> = {}): Selection | undefined {
+function select(session: number, action: string, args: Record<string, Point> = {}, handle?: "start" | "end"): Selection | undefined {
   const scale = pane(session).scale;
   const device = Object.fromEntries(Object.entries(args).map(([key, point]) => [key, { x: point.x * scale, y: point.y * scale }]));
-  let reply: { selection: { text: string; start: Point; end: Point; cell: { w: number; h: number } } | null };
+  let reply: { selection: { text: string; start: Point; end: Point; cell: { w: number; h: number }; dragged: "start" | "end" | null } | null };
   try {
-    reply = core().call({ op: "session.select", id: session, action, ...device });
+    reply = core().call({ op: "session.select", id: session, action, handle, ...device });
   } catch {
     return undefined;
   }
@@ -214,6 +236,7 @@ function select(session: number, action: string, args: Record<string, Point> = {
     start: { x: view.start.x / scale, y: view.start.y / scale },
     end: { x: view.end.x / scale, y: view.end.y / scale },
     cell: { w: view.cell.w / scale, h: view.cell.h / scale },
+    dragged: view.dragged ?? undefined,
   };
   selections.set(session, shown);
   return shown;
@@ -257,11 +280,18 @@ export function tapOpensKeyboard(session: number): boolean {
  * press alone, the release coming when the finger lifts. A press with no release right after it
  * is a long press: it selects the word under the finger, moves extend it by words, and when the
  * finger lifts the selection gets handles and a bar of actions, as Android text does. A tap is a
- * click (a program that reads the mouse gets it) and drops the selection.
+ * click (a program that reads the mouse gets it) and drops the selection. The finger lifts in
+ * the pane it went down on, wherever it is then (`session` names the pane under it, if any).
  */
-export function touchPointer(session: number, phase: PointerPhase, input: Modifiers & { button?: number; deltaY?: number; x: number; y: number }): void {
+export function touchPointer(session: number | undefined, phase: PointerPhase, input: Modifiers & { button?: number; deltaY?: number; x: number; y: number }): void {
+  if (phase === "up" && pressed !== undefined) {
+    session = pressed.session;
+    pressed = undefined;
+  }
+  if (session === undefined) return;
   const state = pane(session);
   if (phase === "down") {
+    pressed = { session, finger: true };
     state.originX = input.x - state.x;
     state.originY = input.y - state.y;
     if (pending) clearTimeout(pending.timer);
@@ -302,11 +332,6 @@ export function touchPointer(session: number, phase: PointerPhase, input: Modifi
     }
   }
   forwardPointer(session, phase, input);
-  // The text moved under the selection: the handles follow it.
-  if (phase === "wheel" && selections.has(session)) {
-    select(session, "get");
-    refresh();
-  }
 }
 
 /** A handle dragged: the point it stands for is above the finger, on the text it marks. */
@@ -326,16 +351,10 @@ function handleStart(session: number, which: "start" | "end", at: Point): void {
 function handleMove(at: Point): void {
   if (!dragging) return;
   const { session, which, dx, dy } = dragging;
-  const shown = selections.get(session);
-  if (!shown) return;
   const state = pane(session);
-  const point = { x: at.x - state.originX + dx, y: at.y - state.originY + dy };
-  const start = { x: shown.start.x + shown.cell.w / 2, y: shown.start.y + shown.cell.h / 2 };
-  const end = { x: shown.end.x - shown.cell.w / 2, y: shown.end.y - shown.cell.h / 2 };
-  const moved = which === "start" ? select(session, "range", { from: point, to: end }) : select(session, "range", { from: start, to: point });
+  const moved = select(session, "drag", { at: { x: at.x - state.originX + dx, y: at.y - state.originY + dy } }, which);
   // Dragged past the other handle: the two swap, as on Android.
-  if (moved && which === "start" && (point.y > end.y + shown.cell.h / 2 || (Math.abs(point.y - end.y) < shown.cell.h / 2 && point.x > end.x))) dragging.which = "end";
-  else if (moved && which === "end" && (point.y < start.y - shown.cell.h / 2 || (Math.abs(point.y - start.y) < shown.cell.h / 2 && point.x < start.x))) dragging.which = "start";
+  if (moved?.dragged) dragging.which = moved.dragged;
   refresh();
 }
 
@@ -391,17 +410,22 @@ function ToolbarAction({ label, onClick }: { label: string; onClick: () => void 
  */
 export function SelectionOverlay({ session }: { session: number }) {
   const shown = selections.get(session);
-  const width = pane(session).width;
+  const { width, height } = pane(session);
   if (!shown) return null;
   const toolbarWidth = 248;
   const above = shown.start.y - 56;
-  const top = Math.max(4, Math.min(above >= 4 ? above : shown.end.y + HANDLE + 12, pane(session).height - 48));
+  const top = Math.max(4, Math.min(above >= 4 ? above : shown.end.y + HANDLE + 12, height - 48));
   const middle = (shown.start.x + shown.end.x) / 2;
   const left = Math.max(4, Math.min(middle - toolbarWidth / 2, width - toolbarWidth - 4));
+  // A handle shows only while the line it marks (ending at `bottom`) is on screen, inside the
+  // padding, which the core rounds to whole device pixels.
+  const padding = ui.appearance.padding;
+  const onScreen = (bottom: number) => bottom - shown.cell.h >= padding - 0.5 && bottom <= height - padding + 0.5;
+  const start = { x: shown.start.x, y: shown.start.y + shown.cell.h };
   return (
     <>
-      <Handle session={session} which="start" at={{ x: shown.start.x, y: shown.start.y + shown.cell.h }} />
-      <Handle session={session} which="end" at={{ x: shown.end.x, y: shown.end.y }} />
+      {onScreen(start.y) ? <Handle session={session} which="start" at={start} /> : null}
+      {onScreen(shown.end.y) ? <Handle session={session} which="end" at={shown.end} /> : null}
       <Row
         align="center"
         style={{ position: "absolute", left, top, height: 44, padding: { left: 2, right: 2 }, background: color.raised, radius: 22, borderColor: color.lineStrong, borderWidth: 1, boxShadow: shadow }}
@@ -427,7 +451,12 @@ function pane(session: number): PaneState {
 }
 
 function onSurface(session: number, event: SurfaceEvent): void {
-  pane(session).scale = event.scale;
+  const state = pane(session);
+  state.scale = event.scale;
+  if (event.type === "ready" || event.type === "resize") {
+    state.width = event.width / event.scale;
+    state.height = event.height / event.scale;
+  }
   if (event.type === "resize") {
     core().resize(session, event.width, event.height, event.scale);
     // A resize (the keyboard opening) reflows the screen and drops the selection: the handles go too.
@@ -455,28 +484,152 @@ function onSurface(session: number, event: SurfaceEvent): void {
  */
 export function forwardPointer(session: number, phase: PointerPhase, input: Modifiers & { button?: number; deltaY?: number }): void {
   const state = pane(session);
-  // A finger drags the text along with it: one line per line height moved, where a mouse
-  // wheel's notch (100 px) moves three lines.
-  if (phase === "wheel" && touch() && input.deltaY) input = { ...input, deltaY: input.deltaY * 100 / (3 * ui.appearance.fontSize * 1.3) };
-  core().pointer(session, { ...input, phase, x: state.x * state.scale, y: state.y * state.scale });
+  // A finger drags the text along with it, where a mouse wheel's notch moves three lines: the
+  // core, which knows the line height, moves it a line per line height of the drag.
+  if (phase === "wheel" && touch()) {
+    phase = "pan";
+    input = { ...input, deltaY: (input.deltaY ?? 0) * state.scale };
+  }
+  sendPointer(session, { ...input, phase, x: state.x * state.scale, y: state.y * state.scale });
+}
+
+/**
+ * The pane's node outlives its session until the next render, and a captured pointer keeps
+ * reporting to it: input for a session that closed meanwhile goes nowhere.
+ */
+function sendPointer(session: number, input: PointerInput): void {
+  try { core().pointer(session, input); } catch { /* closed */ }
+}
+
+/** The pane a mouse button or a finger went down on: it has the pointer until that comes up. */
+let pressed: { session: number; finger: boolean } | undefined;
+
+/**
+ * Mouse input for the pane under the pointer, if any. A press captures the pointer, so a drag
+ * goes on over the rest of the window and past it (scrolling as it leaves the text), and the
+ * release reaches the pane wherever it happens.
+ */
+export function mousePointer(session: number | undefined, phase: PointerPhase, input: Modifiers & { button?: number; deltaY?: number }): void {
+  if (phase === "up" && pressed !== undefined) {
+    const owner = pressed.session;
+    pressed = undefined;
+    app().capturePointer(null);
+    forwardPointer(owner, "up", input);
+    return;
+  }
+  if (session === undefined) return;
+  if (phase === "down") {
+    pressed = { session, finger: false };
+    app().capturePointer(terminalNodeId(session));
+  }
+  forwardPointer(session, phase, input);
+}
+
+/**
+ * Ends a press whose release will not come: the window lost the focus (Alt+Tab mid-drag) or went
+ * to the background. A held key stops, and the pane pressed ends its drag as on a release.
+ */
+export function endPress(): void {
+  releaseKey();
+  if (pending) {
+    clearTimeout(pending.timer);
+    pending = undefined;
+  }
+  if (pressed === undefined) return;
+  const up = { ...NO_MODIFIERS, button: 0 };
+  if (pressed.finger) touchPointer(undefined, "up", { ...up, x: 0, y: 0 });
+  else mousePointer(undefined, "up", up);
+}
+
+function movePointer(session: number, point: Point): void {
+  const state = pane(session);
+  state.x = point.x;
+  state.y = point.y;
+  // Motion carries no modifier state; the core only needs it while a button is held or
+  // the program asked for motion reports.
+  sendPointer(session, { ...NO_MODIFIERS, phase: "move", x: point.x * state.scale, y: point.y * state.scale });
+}
+
+// A surface's events and the pointer's motion over it are read from the app's event stream: as
+// element handlers each would render the whole app, every mouse move and twice per tab switch.
+onAppEvent(event => {
+  // A finger lifting ends a held key of the extra row, wherever it lifts.
+  if (event.type === "pointer" && event.phase === "up") releaseKey();
+  if ((event.type === "windowFocus" && !event.focused) || event.type === "background") endPress();
+  if (event.type !== "surface" && event.type !== "pointerMove") return;
+  const session = sessionOfNode(event.id);
+  if (session === undefined) return;
+  if (event.type === "pointerMove") movePointer(session, event);
+  else onSurface(session, { type: event.event, width: event.width, height: event.height, scale: event.scale, handle: event.handle, handleType: event.handleType, message: event.message });
+});
+
+/** Whether the paste confirmation is open. */
+export function pasteAsked(): boolean {
+  return ui.heldPaste !== undefined;
+}
+
+/** Whether a dialog over the panes has the keys (the palette, a prompt, the paste confirmation, the security report): none may reach the terminal behind it. */
+export function keysCovered(): boolean {
+  return ui.paletteOpen || ui.prompts.length > 0 || pasteAsked() || ui.auditOpen !== undefined;
+}
+
+function answerPaste(paste: boolean): void {
+  const open = ui.heldPaste;
+  ui.heldPaste = undefined;
+  if (open && paste) {
+    try { core().call({ op: "session.paste", id: open.session, text: open.text, confirmed: true }); } catch { /* closed meanwhile */ }
+  }
+  refresh();
+}
+
+onCoreEvent(event => {
+  const session = event.session;
+  // Output or a scroll moved the text under the handles: they follow it.
+  if (event.type === "session.selectionMoved" && session !== undefined && selections.has(session)) {
+    select(session, "get");
+    refresh();
+  }
+});
+
+const PREVIEW_LINES = 8;
+
+/** Asks before a paste whose line breaks would each run what comes before them. */
+export function PasteDialog() {
+  const open = ui.heldPaste;
+  const lines = open ? open.text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n") : [];
+  return (
+    <Dialog
+      open={open !== undefined}
+      onOpenChange={next => { if (!next) answerPaste(false); }}
+      title={t("Paste text with line breaks?")}
+      width={dialogWidth(520)}
+      closeOnOverlay
+      closeOnEscape
+      footer={
+        <Row gap={8} justify="end">
+          <Action label={t("Cancel")} onClick={() => answerPaste(false)} />
+          <Action tone="primary" label={t("Paste")} onClick={() => answerPaste(true)} />
+        </Row>
+      }
+    >
+      {open ? (
+        <Column gap={10}>
+          <Column gap={2} style={{ padding: 10, background: color.terminal, radius: radius.control }}>
+            {lines.slice(0, PREVIEW_LINES).map((line, index) => (
+              <Text key={index} size={12.5} color={color.text} style={{ ...mono, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{line || " "}</Text>
+            ))}
+            {lines.length > PREVIEW_LINES ? <Hint>{t("and {count} more", { count: lines.length - PREVIEW_LINES })}</Hint> : null}
+          </Column>
+          <Hint>{t("Here each line break works as Enter: every line runs as soon as it is pasted.")}</Hint>
+        </Column>
+      ) : null}
+    </Dialog>
+  );
 }
 
 /** A session's terminal: the native core paints and presents it into this surface. */
 export function TerminalPane({ session }: { session: number }) {
-  return (
-    <Surface
-      id={terminalNodeId(session)}
-      style={{ flex: 1, cursor: "text" }}
-      onSurface={event => onSurface(session, event)}
-      onSize={size => { pane(session).width = size.width; pane(session).height = size.height; }}
-      onPointerMove={point => {
-        const state = pane(session);
-        state.x = point.x;
-        state.y = point.y;
-        // Motion carries no modifier state; the core only needs it while a button is held or
-        // the program asked for motion reports.
-        core().pointer(session, { ...NO_MODIFIERS, phase: "move", x: point.x * state.scale, y: point.y * state.scale });
-      }}
-    />
-  );
+  // Tarve reports motion only over a node with a pointer handler: this one asks for it, and
+  // the motion itself arrives through onAppEvent above.
+  return <Surface id={terminalNodeId(session)} style={{ flex: 1, cursor: "text" }} onPointerLeave={() => {}} />;
 }

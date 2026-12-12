@@ -4,7 +4,8 @@ import { Glyph, type IconId } from "../ui/icons";
 import { compact, Dialog, dialogWidth, touch, Action, ANDROID, Hint, IconAction, Label, TextField, TextLine, mono } from "../ui/kit";
 import { color, radius, shadow } from "../ui/tokens";
 import { compareNames, locale, plural, t } from "../i18n";
-import { hiddenByFilters, nameHider } from "../state/filters";
+import { hiddenByFilters, nameFilters, nameHider } from "../state/filters";
+import { FileRows, revealRow } from "./FileRows";
 import { BookmarksButton, bookmarksOpen } from "./Bookmarks";
 import { SftpLog, toggleLog } from "./SftpLog";
 import { EditedFileDialog } from "./EditedFile";
@@ -36,6 +37,8 @@ interface Draft {
   /** What a drag is over: a folder's name, ".." for the parent, "" for the list. */
   dropOver?: string;
   transfers: TransferFilter;
+  /** The entries as last listed, and what they were listed from. */
+  listed?: { entries: RemoteEntry[]; by: string; shown: RemoteEntry[] };
 }
 
 const drafts = new Map<number, Draft>();
@@ -45,6 +48,8 @@ function draft(files: FilesInfo): Draft {
   if (!value) drafts.set(files.id, (value = { selection: new Set(), sort: { key: "name", desc: false }, transfers: "all" }));
   return value;
 }
+
+const rowsId = (files: FilesInfo) => `files-rows-${files.id}`;
 
 const DOUBLE_CLICK_MS = 450;
 
@@ -63,12 +68,17 @@ export function pointerModifiers(event: { ctrlKey: boolean; metaKey: boolean; sh
 export function visibleEntries(files: FilesInfo): RemoteEntry[] {
   const state = draft(files);
   const filter = state.filter?.trim().toLowerCase();
-  const saved = nameHider();
   const { key, desc } = state.sort;
+  // Listed again only when one of these changes, not on every render that draws the list.
+  const by = [files.hideHidden, filter, key, desc, locale(), ...nameFilters.list.map(saved => `${saved.enabled} ${saved.pattern}`)].join("\n");
+  if (state.listed?.entries === files.entries && state.listed.by === by) return state.listed.shown;
+  const saved = nameHider();
   const order = entryOrder(key);
-  return files.entries
+  const shown = files.entries
     .filter(entry => !(files.hideHidden && entry.name.startsWith(".")) && !saved(entry.name) && (!filter || entry.name.toLowerCase().includes(filter)))
     .sort((a, b) => Number(b.directory) - Number(a.directory) || (desc ? -order(a, b) : order(a, b)));
+  state.listed = { entries: files.entries, by, shown };
+  return shown;
 }
 
 /** How a column sorts, ascending; ties go by name. */
@@ -190,11 +200,22 @@ export function size(bytes: number): string {
   return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
 }
 
+let dateFormats: { locale: string; day: Intl.DateTimeFormat; year: Intl.DateTimeFormat; time: Intl.DateTimeFormat } | undefined;
+
 export function when(seconds: number): string {
   if (!seconds) return "";
   const date = new Date(seconds * 1000);
-  const sameYear = date.getFullYear() === new Date().getFullYear();
-  return date.toLocaleDateString(locale(), sameYear ? { day: "numeric", month: "short" } : { day: "numeric", month: "short", year: "numeric" }) + (sameYear ? ` ${date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}` : "");
+  // Made once per language, not once per row drawn.
+  const tag = locale();
+  if (dateFormats?.locale !== tag) {
+    dateFormats = {
+      locale: tag,
+      day: new Intl.DateTimeFormat(tag, { day: "numeric", month: "short" }),
+      year: new Intl.DateTimeFormat(tag, { day: "numeric", month: "short", year: "numeric" }),
+      time: new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }),
+    };
+  }
+  return date.getFullYear() === new Date().getFullYear() ? `${dateFormats.day.format(date)} ${dateFormats.time.format(date)}` : dateFormats.year.format(date);
 }
 
 async function pickUpload(files: FilesInfo) {
@@ -654,13 +675,17 @@ export function Files({ files }: { files: FilesInfo }) {
           onDrop={() => { state.dropOver = undefined; if (localDrag.current?.files === files) void uploadFiles(files, localDrag.current.paths); refresh(); }}
           style={{ minHeight: 0, margin: 4, cursor: "default", radius: radius.control, borderWidth: 1, borderColor: listOver ? color.accent : "transparent", background: listOver ? color.accentSoft : "transparent" }}
         >
-          <Scroll flex={1}>
-            {/* While a folder loads its rows are stale: they take no clicks, drags nor hover. */}
-            <Column gap={1} style={{ padding: { left: 4, right: 4, bottom: 16 }, opacity: files.loading ? 0.6 : 1, pointerEvents: files.loading ? "none" : "auto" }}>
-              {shown.map((entry, index) => <EntryRow key={entry.name} files={files} entry={entry} index={index} />)}
-              {shown.length === 0 && !files.loading ? <Row style={{ padding: 16 }}><Text size={13} color={color.faint}>{files.entries.length ? t("Nothing matches the filter.") : t("This folder is empty.")}</Text></Row> : null}
-            </Column>
-          </Scroll>
+          {/* While a folder loads its rows are stale: they take no clicks, drags nor hover. */}
+          <FileRows
+            id={rowsId(files)}
+            folder={files.path}
+            items={shown}
+            keyOf={entry => entry.name}
+            rowIds={`files-entry-${files.id}-`}
+            row={(entry, index) => <EntryRow files={files} entry={entry} index={index} />}
+            empty={files.loading ? null : <Row style={{ padding: { left: 20, right: 20, top: 16, bottom: 16 } }}><Text size={13} color={color.faint}>{files.entries.length ? t("Nothing matches the filter.") : t("This folder is empty.")}</Text></Row>}
+            style={{ opacity: files.loading ? 0.6 : 1, pointerEvents: files.loading ? "none" : "auto" }}
+          />
         </Pressable>
         <StatusBar files={files} shown={shown} />
       </Column>
@@ -697,7 +722,8 @@ function SortHeader({ files, column, label, style }: { files: FilesInfo; column:
 
 /** Under the list: how many folders and files, their size, and what is selected. */
 function StatusBar({ files, shown }: { files: FilesInfo; shown: RemoteEntry[] }) {
-  const picked = selectedEntries(files);
+  const selection = draft(files).selection;
+  const picked = shown.filter(entry => selection.has(entry.name));
   const filtered = hiddenByFilters(files.entries, files.hideHidden);
   const total = (entries: RemoteEntry[]) => entries.reduce((sum, entry) => sum + (entry.directory ? 0 : entry.size), 0);
   const folders = shown.filter(entry => entry.directory).length;
@@ -919,8 +945,10 @@ export function filesKey(event: { key: string; id: string | null; ctrlKey: boole
       if (event.shiftKey && state.anchor !== undefined) state.selection.add(shown[next]!.name);
       else state.selection = new Set([shown[next]!.name]);
       state.anchor = shown[next]!.name;
-      dialogs.focus(`files-entry-${files.id}-${next}`);
+      // Rendered first, so the row is drawn by the time the focus moves to it.
+      revealRow(rowsId(files), next);
       refresh();
+      dialogs.focus(`files-entry-${files.id}-${next}`);
       return true;
     }
   }

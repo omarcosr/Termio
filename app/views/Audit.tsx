@@ -57,19 +57,21 @@ function Badge({ severity }: { severity: AuditSeverity }) {
   );
 }
 
-function Block({ label, text, copy }: { label: string; text: string; copy?: boolean }) {
+/** `copy`: the id of the button that copies the text, one per row (several can be open at once). */
+function Block({ label, text, copy }: { label: string; text: string; copy?: string }) {
   return (
     <Column gap={5}>
       <Row align="center" justify="between">
         <Text size={11} weight={650} color={color.faint}>{label}</Text>
-        {copy ? <IconAction icon="copy" size={22} label={t("Copy {label}", { label: label.toLowerCase() })} onClick={() => { void clipboard.writeText(text).then(() => toast(t("Copied"))); }} /> : null}
+        {copy ? <IconAction id={copy} icon="copy" size={22} label={t("Copy {label}", { label: label.toLowerCase() })} onClick={() => { void clipboard.writeText(text).then(() => toast(t("Copied"))); }} /> : null}
       </Row>
       <Text size={11.5} color={color.muted} style={{ ...mono, whiteSpace: "pre-wrap", padding: 10, radius: 7, background: color.canvas, borderColor: color.line, borderWidth: 1 }}>{text}</Text>
     </Column>
   );
 }
 
-function FindingRow({ finding, report }: { finding: AuditFinding; report: AuditReport }) {
+/** `row`: its place in the list, which names its controls; the core can send two findings with one id (a port on 0.0.0.0 and on ::). */
+function FindingRow({ finding, report, row }: { finding: AuditFinding; report: AuditReport; row: number }) {
   const open = expanded.has(finding.id);
   return (
     <Column style={{ borderColor: color.line, borderWidth: { bottom: 1 } }}>
@@ -87,7 +89,7 @@ function FindingRow({ finding, report }: { finding: AuditFinding; report: AuditR
         <Column gap={12} style={{ padding: { left: 6, right: 6, bottom: 14, top: 2 } }}>
           {finding.detail ? <Text size={12.5} color={color.muted} style={{ lineHeight: 1.5 }}>{message(finding.messages?.detail ?? finding.detail)}</Text> : null}
           {finding.evidence ? <Block label={t("Evidence")} text={finding.evidence} /> : null}
-          {finding.fix ? <Block label={t("How to fix")} text={message(finding.messages?.fix ?? finding.fix)} copy /> : null}
+          {finding.fix ? <Block label={t("How to fix")} text={message(finding.messages?.fix ?? finding.fix)} copy={`audit-fix-${row}`} /> : null}
           <Text size={11} color={color.faint}>{t("Source: {source} · {hint}", { source: sourceLabel(finding, report), hint: SEVERITY_HINT()[finding.severity] })}</Text>
         </Column>
       ) : null}
@@ -255,7 +257,7 @@ function Intro() {
 }
 
 /** A host's audit at a glance, beside its name: the worst finding or the run in progress. */
-export function AuditChip({ hostId }: { hostId: string }) {
+export function AuditChip({ hostId, focusable = true }: { hostId: string; focusable?: boolean }) {
   const report = ui.audits[hostId];
   const running = ui.auditRuns[hostId]?.state === "running";
   if (!report && !running) return null;
@@ -263,18 +265,21 @@ export function AuditChip({ hostId }: { hostId: string }) {
   const tone = running ? color.accent : worst ? severityTint(worst) : color.ok;
   const label = running ? t("Auditing…") : worst ? `${report!.counts[worst]} ${SEVERITY_LABEL()[worst].toLowerCase()}` : t("No issues");
   return (
-    <Pressable focusable control={{ role: "button", label: t("Security report: {label}", { label }) }} onClick={() => { ui.auditOpen = hostId; }} style={{ direction: "row", align: "center", gap: 5, height: 22, padding: { left: 7, right: 8 }, radius: 11, cursor: "pointer", borderColor: tone, borderWidth: 1, hover: { background: color.hover } }}>
+    <Pressable focusable={focusable} control={{ role: "button", label: t("Security report: {label}", { label }) }} onClick={() => { ui.auditOpen = hostId; }} style={{ direction: "row", align: "center", gap: 5, height: 22, padding: { left: 7, right: 8 }, radius: 11, cursor: "pointer", borderColor: tone, borderWidth: 1, hover: { background: color.hover } }}>
       {running ? <Row style={{ width: 11, height: 11, spin: 800 }}><Glyph name="loader" size={11} color={tone} /></Row> : <Glyph name="shield" size={11} color={tone} />}
       <Text size={11.5} weight={600} color={tone} style={{ whiteSpace: "nowrap" }}>{label}</Text>
     </Pressable>
   );
 }
 
-/** The audit where a host's session shows: its report badge once there is one, else a shield that opens the audit. */
+/**
+ * The audit where a host's session shows: its report badge once there is one, else a shield that
+ * opens the audit. Neither takes the focus: it would open the audit again on each Enter typed into the terminal.
+ */
 export function AuditButton({ id, hostId, size = 24 }: { id: string; hostId: string; size?: number }) {
   if (!ui.auditSettings.enabled) return null;
-  if (ui.audits[hostId] || ui.auditRuns[hostId]?.state === "running") return <AuditChip hostId={hostId} />;
-  return <IconAction id={id} icon="shield" size={size}label={t("Security audit of this server")} onClick={() => { ui.auditOpen = hostId; }} />;
+  if (ui.audits[hostId] || ui.auditRuns[hostId]?.state === "running") return <AuditChip hostId={hostId} focusable={false} />;
+  return <IconAction id={id} icon="shield" size={size} focusable={false} label={t("Security audit of this server")} onClick={() => { ui.auditOpen = hostId; }} />;
 }
 
 /** The audit in the host editor: what the last run found and the way to the full report. */
@@ -333,7 +338,8 @@ export function Audit() {
           <Text size={16} weight={650} color={color.text} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{`${t("Security audit")} · ${name}`}</Text>
           {report && !narrow ? <Action label={t("Copy report")} icon="copy" onClick={() => { void clipboard.writeText(markdown(name, report)).then(() => toast(t("Report copied as Markdown"))); }} /> : null}
           {enabled && hostId ? <Action label={running ? t("Running…") : report ? t("Run again") : t("Run audit")} icon="refresh" tone={report ? "quiet" : "primary"} busy={running} onClick={() => runAudit(hostId)} /> : null}
-          <IconAction icon="x" label={t("Close")} onClick={() => { ui.auditOpen = undefined; }} />
+          {/* Its own id: the host editor's Close can be on screen beneath it. */}
+          <IconAction id="audit-close" icon="x" label={t("Close")} onClick={() => { ui.auditOpen = undefined; }} />
         </Row>
         <Scroll flex={1} style={{ minHeight: 0 }}>
           <Column gap={16} style={{ padding: { left: gutter, right: gutter, top: 18, bottom: 20 } }}>
@@ -359,7 +365,7 @@ export function Audit() {
                   <Text size={12} color={color.faint} style={{ flex: 1 }}>{t("{shown} of {total} findings · select one for its evidence and fix", { shown: findings.length, total: report.findings.length })}</Text>
                   {filtered ? <Action label={t("Show all")} onClick={() => { severityFilter = "all"; categoryFilter = "all"; refresh(); }} /> : null}
                 </Row>
-                <Column>{findings.map(finding => <FindingRow key={finding.id} finding={finding} report={report} />)}</Column>
+                <Column>{findings.map((finding, row) => <FindingRow key={finding.id} finding={finding} report={report} row={row} />)}</Column>
               </Column>
             ) : enabled && !running ? <Intro /> : null}
           </Column>

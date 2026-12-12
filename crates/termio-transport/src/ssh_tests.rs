@@ -711,7 +711,7 @@ fn without_the_agent_the_session_falls_back_to_plain_ssh() {
     let shell = AgentShell::connect(target(port, "secret"), 80, 24, Arc::new(Answer { trust: true, asked: Mutex::new(Vec::new()) }), sink.clone());
     shell.write(b"typed early").unwrap();
     wait_for("the plain shell", || String::from_utf8_lossy(&sink.output.lock().unwrap()).contains("welcome"));
-    assert!(sink.notices.lock().unwrap().iter().any(|(kind, detail)| kind == "agent" && detail.contains("not installed")));
+    assert!(sink.notices.lock().unwrap().iter().any(|(kind, detail)| kind == "agent.missing" && detail.contains("not installed")), "an install would fix it");
     wait_for("the input typed while starting", || String::from_utf8_lossy(&sink.output.lock().unwrap()).contains("echo:typed early"));
 }
 

@@ -2,7 +2,7 @@
 // id with its values and the English text (crates/termio-core/src/msg.rs); the UI looks the id up
 // in the catalog of the chosen language and fills the values in. English, a text the core does
 // not translate (a command, a path) and an id a catalog lacks show the core's English text.
-import { language, locale, type Language } from "./index";
+import { language, type Language } from "./index";
 import { messagesPt } from "./messages-pt";
 
 export interface Message {
@@ -15,7 +15,7 @@ export interface Message {
 
 export type MessageArg = string | number | Message;
 
-/** A translation: one text, or one per plural form of `{count}` (Intl.PluralRules categories). */
+/** A translation: one text, or one for a `{count}` of 1 and one for any other. */
 export type CatalogEntry = string | { one: string; other: string };
 
 const catalogs: Record<Language, Record<string, CatalogEntry>> = { en: {}, "pt-BR": messagesPt };
@@ -35,6 +35,7 @@ export function message(msg: Message | string | null | undefined): string {
   const entry = msg.key ? catalogs[language()][msg.key] : undefined;
   if (entry === undefined) return msg.text;
   const count = msg.args?.count;
-  const text = typeof entry === "string" ? entry : typeof count === "number" && new Intl.PluralRules(locale()).select(count) === "one" ? entry.one : entry.other;
+  // By hand, as plural() does: txiki.js, the built app's runtime, has no Intl.PluralRules.
+  const text = typeof entry === "string" ? entry : count === 1 ? entry.one : entry.other;
   return text.replace(/\{(\w+)\}/g, (_, name: string) => arg(msg.args?.[name]));
 }

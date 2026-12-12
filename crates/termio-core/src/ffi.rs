@@ -294,7 +294,8 @@ pub unsafe extern "C" fn termio_key(session: u32, down: u32, key: *const u8, key
     })
 }
 
-/// Text that is not a key press: a paste or an IME commit (UTF-8).
+/// Typed text that is not a key press: an IME commit, a soft keyboard's word (UTF-8). Pastes go
+/// through the `session.paste` request.
 ///
 /// # Safety
 /// `pointer` points to `length` readable bytes.
@@ -314,7 +315,8 @@ pub unsafe extern "C" fn termio_text(session: u32, pointer: *const u8, length: u
     })
 }
 
-/// A pointer event in device pixels relative to the surface. `phase`: 0 down, 1 up, 2 wheel, 3 move.
+/// A pointer event in device pixels relative to the surface. `phase`: 0 down, 1 up, 2 wheel,
+/// 3 move, 4 a finger dragging the text.
 #[unsafe(no_mangle)]
 pub extern "C" fn termio_pointer(session: u32, phase: u32, x: f32, y: f32, button: i32, delta_y: f32, mods: u32) -> i32 {
     guard(|| {
@@ -323,6 +325,7 @@ pub extern "C" fn termio_pointer(session: u32, phase: u32, x: f32, y: f32, butto
             1 => PointerPhase::Up,
             2 => PointerPhase::Wheel,
             3 => PointerPhase::Move,
+            4 => PointerPhase::Pan,
             _ => return INVALID,
         };
         let event = PointerEvent { phase, x, y, button, delta_y, mods };

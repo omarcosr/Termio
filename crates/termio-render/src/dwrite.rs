@@ -6,11 +6,11 @@ use crate::raster::Glyph;
 use std::collections::HashMap;
 use std::path::Path;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, Interface, PCWSTR};
 
 pub struct DirectWrite {
     factory: IDWriteFactory,
-    faces: HashMap<(usize, bool, bool), Option<IDWriteFontFace>>,
+    faces: HashMap<(usize, Option<u16>, bool, bool), Option<IDWriteFontFace>>,
 }
 
 // SAFETY: the factory is created shared (free-threaded) and the faces are only used behind the
@@ -38,9 +38,9 @@ impl DirectWrite {
         self.faces.clear();
     }
 
-    fn face(&mut self, slot: usize, path: &Path, index: u32, bold: bool, italic: bool) -> Option<IDWriteFontFace> {
+    fn face(&mut self, slot: usize, path: &Path, index: u32, weight: Option<u16>, bold: bool, italic: bool) -> Option<IDWriteFontFace> {
         self.faces
-            .entry((slot, bold, italic))
+            .entry((slot, weight, bold, italic))
             .or_insert_with(|| {
                 let wide = HSTRING::from(path.as_os_str());
                 // SAFETY: the path outlives the calls; out-parameters are locals.
@@ -58,16 +58,25 @@ impl DirectWrite {
                     if italic {
                         simulations |= DWRITE_FONT_SIMULATIONS_OBLIQUE;
                     }
-                    self.factory.CreateFontFace(face_type, &[Some(file)], index, simulations).ok()
+                    match weight {
+                        // A variable font's instance at that weight: the plain face is its default.
+                        Some(weight) => {
+                            let axis = [DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT, value: weight as f32 }];
+                            let resource = self.factory.cast::<IDWriteFactory6>().ok()?.CreateFontResource(&file, index).ok()?;
+                            resource.CreateFontFace(simulations, &axis).ok()?.cast().ok()
+                        }
+                        None => self.factory.CreateFontFace(face_type, &[Some(file)], index, simulations).ok(),
+                    }
                 }
             })
             .clone()
     }
 
     /// ClearType coverage of one glyph at `size` pixels per em, as RGBA subpixel samples.
+    /// `weight` sets a variable font's weight axis; `bold` and `italic` simulate what the face lacks.
     #[allow(clippy::too_many_arguments)]
-    pub fn glyph(&mut self, slot: usize, path: &Path, index: u32, glyph: u16, size: f32, bold: bool, italic: bool) -> Option<Glyph> {
-        let face = self.face(slot, path, index, bold, italic)?;
+    pub fn glyph(&mut self, slot: usize, path: &Path, index: u32, glyph: u16, size: f32, weight: Option<u16>, bold: bool, italic: bool) -> Option<Glyph> {
+        let face = self.face(slot, path, index, weight, bold, italic)?;
         let indices = [glyph];
         let advances = [0f32];
         let offsets = [DWRITE_GLYPH_OFFSET::default()];
@@ -87,17 +96,36 @@ impl DirectWrite {
                 // ClearType smoothing across only: the symmetric mode also smooths vertically,
                 // which smears every horizontal stroke (the bar of an E, the top of a T) over two
                 // grey pixel rows and reads as blurry text.
-                let analysis = self
-                    .factory
-                    .CreateGlyphRunAnalysis(&run, 1.0, None, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0.0, 0.0)
-                    .ok()?;
-                let bounds = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1).ok()?;
+                let render = |origin: f32| {
+                    let analysis = self
+                        .factory
+                        .CreateGlyphRunAnalysis(&run, 1.0, None, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, origin, 0.0)
+                        .ok()?;
+                    let bounds = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1).ok()?;
+                    let (width, height) = ((bounds.right - bounds.left).max(0) as usize, (bounds.bottom - bounds.top).max(0) as usize);
+                    let mut rgb = vec![0u8; width * height * 3];
+                    if !rgb.is_empty() {
+                        analysis.CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut rgb).ok()?;
+                    }
+                    Some((bounds, rgb))
+                };
+                let (mut bounds, mut rgb) = render(0.0)?;
+                // The bold simulation widens strokes rightward only, by 1/50 em rounded up to whole
+                // pixels (measured): the glyph is moved back by half, or the cell cuts off its right
+                // side, but no further than the free space left of its ink, or it cuts off the left.
+                if bold && !rgb.is_empty() {
+                    let row = (bounds.right - bounds.left) as usize * 3;
+                    let first = rgb.chunks(row).filter_map(|samples| samples.iter().position(|&coverage| coverage > 0)).min();
+                    let free = first.map_or(0.0, |first| (bounds.left as f32 + first as f32 / 3.0).max(0.0));
+                    let shift = ((size / 50.0).ceil() / 2.0).min(free);
+                    if shift > 0.0 {
+                        (bounds, rgb) = render(-shift)?;
+                    }
+                }
                 let (width, height) = ((bounds.right - bounds.left).max(0) as u32, (bounds.bottom - bounds.top).max(0) as u32);
                 if width == 0 || height == 0 {
                     return Some(Glyph { subpixel: true, left: 0, top: 0, width: 0, height: 0, color: false, data: Vec::new() });
                 }
-                let mut rgb = vec![0u8; width as usize * height as usize * 3];
-                analysis.CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut rgb).ok()?;
                 let data = rgb.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 0]).collect();
                 Some(Glyph { subpixel: true, left: bounds.left, top: -bounds.top, width, height, color: false, data })
             })()

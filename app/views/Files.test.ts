@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { folderHistory } from "../state/folderHistory";
 import { localPathKey, pressLocalPath } from "./LocalPane";
 import { ui, type FilesInfo, type RemoteEntry, type Tab } from "../state/store";
-import { cancelPath, editPathForTest, entryOrder, entryType, filesKey, ownerText, pathKey, permissionsText, pressOutsidePath } from "./Files";
+import { cancelPath, editPathForTest, entryOrder, entryType, filesKey, ownerText, pathKey, permissionsText, pressOutsidePath, visibleEntries } from "./Files";
 
 const entry = (name: string, fields: Partial<RemoteEntry> = {}): RemoteEntry => ({ name, directory: false, size: 0, modified: 0, ...fields });
 
@@ -38,6 +38,16 @@ describe("file list columns", () => {
     expect(sorted("owner")).toEqual(["www", "a.txt", "c.tar.gz", "b"]);
     expect(sorted("type")).toEqual(["b", "c.tar.gz", "www", "a.txt"]);
   });
+});
+
+test("the list is sorted again only once its entries, filters or order change", () => {
+  const files: FilesInfo = { id: 9101, host: "h1", state: "ready", path: "/srv", entries: [...entries], loading: false, transfers: [] };
+  const listed = visibleEntries(files);
+  expect(visibleEntries(files)).toBe(listed);
+  files.entries = [...entries, entry(".profile")];
+  expect(visibleEntries(files).map(item => item.name)).toContain(".profile");
+  files.hideHidden = true;
+  expect(visibleEntries(files).map(item => item.name)).not.toContain(".profile");
 });
 
 describe("path field history", () => {

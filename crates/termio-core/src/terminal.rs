@@ -3,11 +3,11 @@
 
 use crate::clipboard::{Clipboard, HostClipboard};
 use crate::events;
-use crate::session::{KeyEvent, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, PointerEvent, PointerPhase, Select, SelectionView, Session};
+use crate::session::{Handle, KeyEvent, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, PointerEvent, PointerPhase, Select, SelectionView, Session};
 use crate::surface::{Invalidator, Scene};
 use serde_json::json;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use termio_render::{Canvas, FontMetrics, Fonts, GlyphStyle, Rect, Rgb};
 use termio_transport::{Sink, Transport};
@@ -30,9 +30,33 @@ pub struct Prefs {
     pub cursor: Option<CursorShape>,
     /// Space around the grid, in layout pixels.
     pub padding: f32,
+    pub clipboard: ClipboardKeys,
+}
+
+/// Ways to the clipboard besides Ctrl+Shift+C/V and Shift+Insert, which always work.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipboardKeys {
+    /// The right button copies a selection and pastes without one.
+    pub right_button: bool,
+    /// Plain Ctrl+C copies a selection and Ctrl+V pastes; off, both go to the program.
+    pub ctrl: bool,
+}
+
+impl Default for ClipboardKeys {
+    fn default() -> Self {
+        Self { right_button: true, ctrl: true }
+    }
 }
 
 static PREFS: std::sync::Mutex<Option<Prefs>> = std::sync::Mutex::new(None);
+
+fn clipboard_keys() -> ClipboardKeys {
+    #[cfg(test)]
+    if let Some(keys) = tests::CLIPBOARD_KEYS.with(std::cell::Cell::get) {
+        return keys;
+    }
+    with_prefs(|prefs| prefs.map(|prefs| prefs.clipboard).unwrap_or_default())
+}
 
 pub fn set_prefs(prefs: Prefs) {
     *PREFS.lock().unwrap_or_else(|p| p.into_inner()) = Some(prefs);
@@ -76,6 +100,13 @@ const SCROLLBACK: usize = 10_000;
 const WHEEL_NOTCH_PIXELS: f32 = 100.0;
 const WHEEL_LINES_PER_NOTCH: f32 = 3.0;
 const MULTI_CLICK: Duration = Duration::from_millis(400);
+/// A drag that selects past the top or bottom of the grid scrolls on its own, as in Windows
+/// Terminal: 30 steps a second, at d²/25 + 2 lines a second for a pointer d layout pixels out.
+const AUTOSCROLL_STEP: Duration = Duration::from_micros(33_333);
+
+fn autoscroll_speed(distance: f32) -> f32 {
+    distance * distance / 25.0 + 2.0
+}
 
 fn rgb(color: Color) -> Rgb {
     Rgb(color.r, color.g, color.b)
@@ -212,7 +243,13 @@ impl Predict {
 
     /// Whether guesses of `group` may be drawn now.
     fn shows(&self, group: u64) -> bool {
-        group <= self.confirmed && (self.slow || self.glitch > 0)
+        group <= self.confirmed && self.draws()
+    }
+
+    /// Whether guesses are drawn at all: on a slow link, and on a fast one while the glitch
+    /// trigger is set.
+    fn draws(&self) -> bool {
+        self.slow || self.glitch > 0
     }
 
     fn withdraw(&mut self) {
@@ -790,14 +827,60 @@ impl State {
             None => {}
         }
     }
+
+    /// How far `y` (surface pixels) is above the grid's first row (negative) or below its last
+    /// (positive); 0 over the grid.
+    fn beyond_grid(&self, y: f32) -> f32 {
+        let Some(metrics) = self.metrics else { return 0.0 };
+        let top = self.padding as f32;
+        let bottom = top + self.vt.size().1 as f32 * metrics.cell_h as f32;
+        if y < top {
+            y - top
+        } else if y > bottom {
+            y - bottom
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether the selection the UI draws handles for has moved on screen (output or the view
+    /// scrolled it) since the UI last asked where it is; true once until it asks again.
+    fn handles_moved(&mut self) -> bool {
+        if self.handles.is_none() || self.handles_told || self.vt.selection_bounds() == self.handles {
+            return false;
+        }
+        self.handles_told = true;
+        true
+    }
+}
+
+/// Output parsed per hold of the emulator's lock: a flood gives way to frames and keys between
+/// parts, each about a tenth of a millisecond of parsing on a desktop.
+const PARSE_PART: usize = 16 * 1024;
+
+/// A lock taken in turn. With a plain mutex the reader, which locks again the moment it unlocks,
+/// keeps winning it for as long as a flood lasts and the render and UI threads wait that long;
+/// here a thread waiting holds `turn`, so it is the next to get the data.
+struct FairMutex<T> {
+    turn: Mutex<()>,
+    data: Mutex<T>,
+}
+
+impl<T> FairMutex<T> {
+    fn new(value: T) -> Self {
+        Self { turn: Mutex::new(()), data: Mutex::new(value) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, T> {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        self.data.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 struct State {
     vt: Vt,
     metrics: Option<FontMetrics>,
     padding: i32,
-    /// Row buffer reused between paints.
-    cells: Vec<CellView>,
     /// Where the cursor was painted last, so that line is repainted when it leaves.
     cursor_line: Option<usize>,
     /// Local echo: characters typed on a remote session, drawn before the server echoes them.
@@ -807,10 +890,23 @@ struct State {
     current: Option<usize>,
     /// The mouse button held, when the program is not the one receiving it.
     selecting: bool,
+    /// Where the pointer is while it selects: auto-scroll extends the selection to it.
+    drag_at: (f32, f32),
+    /// Auto-scroll under way: when it last stepped, and the part of a line it owes.
+    autoscroll: Option<(Instant, f32)>,
+    /// A thread steps auto-scroll (tests step it by hand), and whether one is running.
+    autoscroll_thread: bool,
+    ticking: bool,
     /// The button being reported to the program.
     reported: Option<u8>,
     last_click: Option<Click>,
     wheel: f32,
+    /// Device pixels per layout pixel.
+    scale: f32,
+    /// Where the selection the UI draws handles for was when it last asked (`select`).
+    handles: Option<((i32, usize), (i32, usize))>,
+    /// The UI was told the selection moved and has not asked since.
+    handles_told: bool,
 }
 
 struct Link {
@@ -821,8 +917,13 @@ struct Link {
 
 pub struct TerminalSession {
     id: u32,
+    /// For the auto-scroll thread, which must not keep a closed session alive.
+    this: Weak<Self>,
     clipboard: Box<dyn Clipboard>,
-    state: Mutex<State>,
+    state: FairMutex<State>,
+    /// The lines a paint copies out of `state` to draw without holding it; the render thread's
+    /// alone, kept between paints for their allocations.
+    rows: Mutex<Vec<Vec<CellView>>>,
     link: Mutex<Link>,
     invalidator: Invalidator,
 }
@@ -840,23 +941,31 @@ impl TerminalSession {
     }
 
     pub fn with_clipboard(id: u32, invalidator: Invalidator, clipboard: Box<dyn Clipboard>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
             id,
+            this: this.clone(),
             clipboard,
-            state: Mutex::new(State {
+            state: FairMutex::new(State {
                 vt: Vt::new(80, 24, with_prefs(|prefs| prefs.map(|prefs| prefs.theme.clone())).unwrap_or_default(), SCROLLBACK),
                 metrics: None,
                 padding: 0,
-                cells: Vec::new(),
                 cursor_line: None,
                 predict: Predict::new(),
                 matches: Vec::new(),
                 current: None,
                 selecting: false,
+                drag_at: (0.0, 0.0),
+                autoscroll: None,
+                autoscroll_thread: true,
+                ticking: false,
                 reported: None,
                 last_click: None,
                 wheel: 0.0,
+                scale: 1.0,
+                handles: None,
+                handles_told: false,
             }),
+            rows: Mutex::new(Vec::new()),
             link: Mutex::new(Link { transport: None, pending: Vec::new() }),
             invalidator,
         })
@@ -879,11 +988,46 @@ impl TerminalSession {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state.lock()
     }
 
     fn link(&self) -> MutexGuard<'_, Link> {
         self.link.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Arms the timer that repaints once the oldest outstanding guess is due. Nothing else may
+    /// repaint a silent session, and a key on a fast link draws no frame to arm it from.
+    fn arm(&self, state: &mut State) {
+        let Some(&(_, typed)) = state.predict.stamps.front() else { return };
+        let now = Instant::now();
+        let deadline = typed + state.predict.timeout();
+        // On a fast link guesses appear once one is outstanding for the glitch time.
+        let wake = if state.predict.draws() { deadline } else { (typed + GLITCH).min(deadline) };
+        let (typed_due, unguessed_due) = state.replies_due();
+        let wake = [typed_due, unguessed_due].into_iter().flatten().filter(|&due| due > now).fold(wake, Instant::min);
+        if state.predict.armed.is_none_or(|armed| armed <= now || wake < armed) {
+            state.predict.armed = Some(wake);
+            // What the timer waits on: the oldest key and the key that was not guessed.
+            let (key, barrier) = (state.predict.stamps.front().copied(), state.predict.barrier);
+            let this = self.this.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(wake.saturating_duration_since(Instant::now()));
+                let Some(session) = this.upgrade() else { return };
+                let mut state = session.state();
+                // A timer armed since replaces this one.
+                if state.predict.armed != Some(wake) {
+                    return;
+                }
+                if state.predict.stamps.front().copied() == key || (barrier.is_some() && state.predict.barrier == barrier) {
+                    drop(state);
+                    session.invalidator.invalidate();
+                } else {
+                    // Answered in time, so a frame would only hold up the next echo; keys typed
+                    // since get a timer of their own.
+                    session.arm(&mut state);
+                }
+            });
+        }
     }
 
     fn report(&self, result: std::io::Result<()>) {
@@ -912,7 +1056,9 @@ impl TerminalSession {
 
     fn paste_clipboard(&self) {
         match self.clipboard.get() {
-            Ok(Some(text)) => self.text(&text),
+            Ok(Some(text)) => {
+                self.paste(&text, false);
+            }
             // An empty or non-text clipboard is not an error worth reporting.
             Ok(None) => {}
             Err(error) => events::emit(json!({ "type": "session.error", "session": self.id, "message": format!("clipboard: {error}") })),
@@ -931,10 +1077,23 @@ impl TerminalSession {
         })
     }
 
+    /// Tells the UI that the selection it draws handles for moved; it asks where to (`select`).
+    fn selection_moved(&self) {
+        events::emit(json!({ "type": "session.selectionMoved", "session": self.id }));
+    }
+
+    /// A wheel turn, or a finger dragging the text (`Pan`).
     fn wheel(&self, event: &PointerEvent) {
         let mut state = self.state();
-        // Multiplying first keeps a whole notch (100 px) at exactly three lines.
-        state.wheel += event.delta_y * WHEEL_LINES_PER_NOTCH / WHEEL_NOTCH_PIXELS;
+        state.wheel += match event.phase {
+            // The text moves with the finger: a line per line height.
+            PointerPhase::Pan => match state.metrics {
+                Some(metrics) => event.delta_y / metrics.cell_h as f32,
+                None => return,
+            },
+            // Multiplying first keeps a whole notch (100 px) at exactly three lines.
+            _ => event.delta_y * WHEEL_LINES_PER_NOTCH / WHEEL_NOTCH_PIXELS,
+        };
         let lines = state.wheel.trunc() as i32;
         if lines == 0 {
             return;
@@ -959,18 +1118,33 @@ impl TerminalSession {
         } else {
             // A wheel turn toward the user (positive delta) shows newer output.
             state.vt.scroll(-lines);
+            // A drag that selects reaches the text now under the pointer.
+            if state.selecting && let Some(hit) = Self::hit(&state, event.x, event.y) {
+                state.vt.select_to(hit.line, hit.column, hit.right_half);
+            }
         }
+        let moved = state.handles_moved();
         drop(state);
         self.send(&bytes);
+        if moved {
+            self.selection_moved();
+        }
         self.invalidator.invalidate();
     }
 
     fn press(&self, event: &PointerEvent) {
+        let keys = clipboard_keys();
         let mut state = self.state();
         let Some(hit) = Self::hit(&state, event.x, event.y) else { return };
         let modes = state.vt.modes();
         let mods = key_mods(event.mods);
-        let button = event.button.clamp(0, 2) as u8;
+        let button = match event.button {
+            ..=0 => 0,
+            1 => 1,
+            2 => 2,
+            // Back, forward and other extra buttons mean nothing to a terminal.
+            _ => return,
+        };
         // Ctrl+click opens a link under the pointer, even in programs that take the mouse.
         if mods.ctrl && button == 0 {
             let line = hit.line as i32 - state.vt.display_offset() as i32;
@@ -1001,13 +1175,26 @@ impl TerminalSession {
                 };
                 state.vt.select(kind, hit.line, hit.column, hit.right_half);
                 state.selecting = true;
+                state.drag_at = (event.x, event.y);
                 drop(state);
                 self.invalidator.invalidate();
             }
-            // Middle and right buttons paste, as terminals on every platform do.
+            // The right button copies a selection and lets it go, as in Windows Terminal; without
+            // one it pastes, as the middle button does.
+            2 if !keys.right_button => {}
             _ => {
+                let selection = if button == 2 { state.vt.selection_text() } else { None };
+                if selection.is_some() {
+                    state.vt.clear_selection();
+                }
                 drop(state);
-                self.paste_clipboard();
+                match selection {
+                    Some(text) => {
+                        self.copy(&text);
+                        self.invalidator.invalidate();
+                    }
+                    None => self.paste_clipboard(),
+                }
             }
         }
     }
@@ -1018,7 +1205,28 @@ impl TerminalSession {
         let modes = state.vt.modes();
         if state.selecting {
             state.vt.select_to(hit.line, hit.column, hit.right_half);
+            state.drag_at = (event.x, event.y);
+            // Past the top or bottom row the view scrolls on its own until the pointer is back.
+            if state.beyond_grid(event.y) == 0.0 {
+                state.autoscroll = None;
+            } else if state.autoscroll.is_none() {
+                state.autoscroll = Some((Instant::now(), 0.0));
+            }
+            let start = state.autoscroll.is_some() && state.autoscroll_thread && !state.ticking;
+            state.ticking |= start;
             drop(state);
+            if start {
+                let this = self.this.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        std::thread::sleep(AUTOSCROLL_STEP);
+                        let Some(session) = this.upgrade() else { return };
+                        if !session.autoscroll(Instant::now()) {
+                            return;
+                        }
+                    }
+                });
+            }
             return self.invalidator.invalidate();
         }
         let wanted = match state.reported {
@@ -1033,9 +1241,79 @@ impl TerminalSession {
         }
     }
 
+    /// One step of auto-scroll at `now`: scrolls as far as the pointer's distance past the grid
+    /// asks for since the last step and extends the selection to the pointer. False once the
+    /// drag has ended or come back over the grid.
+    fn autoscroll(&self, now: Instant) -> bool {
+        let mut state = self.state();
+        let beyond = state.beyond_grid(state.drag_at.1);
+        let scale = state.scale;
+        let Some((last, owed)) = state.autoscroll.as_mut().filter(|_| beyond != 0.0) else {
+            state.autoscroll = None;
+            state.ticking = false;
+            return false;
+        };
+        let speed = autoscroll_speed(beyond.abs() / scale).copysign(beyond);
+        *owed += speed * now.saturating_duration_since(*last).as_secs_f32();
+        *last = now;
+        let lines = owed.trunc();
+        *owed -= lines;
+        if lines != 0.0 {
+            // Above the grid (negative) shows older output.
+            state.vt.scroll(-(lines as i32));
+            let (x, y) = state.drag_at;
+            if let Some(hit) = Self::hit(&state, x, y) {
+                state.vt.select_to(hit.line, hit.column, hit.right_half);
+            }
+        }
+        let moved = state.handles_moved();
+        drop(state);
+        if moved {
+            self.selection_moved();
+        }
+        if lines != 0.0 {
+            self.invalidator.invalidate();
+        }
+        true
+    }
+
+    /// Typed text (`paste` false) goes as it is. A paste is bracketed when the program asked; a
+    /// line break in one it did not ask for is a command run, so such a paste waits for the
+    /// user to confirm it: unless `confirmed`, it sends nothing, returns false and asks the UI.
+    /// Neither carries control characters but tabs and line breaks: keys send the others, and in
+    /// text, unseen, an escape could end a bracketed paste or Ctrl+O run the line. Each is
+    /// dropped on its own, so what is left cannot form a new one.
+    fn enter(&self, text: &str, paste: bool, confirmed: bool) -> bool {
+        let text: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\t' | '\r' | '\n')).collect();
+        let mut state = self.state();
+        let bracketed = paste && state.vt.modes().bracketed_paste;
+        if paste && !bracketed && !confirmed && text.contains(['\r', '\n']) {
+            drop(state);
+            events::emit(json!({ "type": "session.pasteHeld", "session": self.id, "text": text }));
+            return false;
+        }
+        // As for keys: the echo brings the frame unless this changes what is drawn.
+        let seen = state.vt.display_offset() != 0 || (state.predict.enabled && state.predict.draws());
+        state.vt.scroll_to_bottom();
+        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+        state.predict_text(&normalized);
+        self.arm(&mut state);
+        drop(state);
+        if bracketed {
+            self.send(format!("\x1b[200~{normalized}\x1b[201~").as_bytes());
+        } else {
+            self.send(normalized.as_bytes());
+        }
+        if seen {
+            self.invalidator.invalidate();
+        }
+        true
+    }
+
     fn release(&self, event: &PointerEvent) {
         let mut state = self.state();
         state.selecting = false;
+        state.autoscroll = None;
         let Some(button) = state.reported.take() else { return };
         let Some(hit) = Self::hit(&state, event.x, event.y) else { return };
         let modes = state.vt.modes();
@@ -1047,19 +1325,24 @@ impl TerminalSession {
 
 impl Sink for TerminalSession {
     fn data(&self, bytes: &[u8]) {
-        let events = {
-            let mut state = self.state();
-            let events = state.vt.feed(bytes);
-            state.check();
-            events
-        };
-        for event in events {
-            match event {
-                VtEvent::Reply(reply) => self.send(&reply),
-                VtEvent::Title(title) => events::emit(json!({ "type": "session.title", "session": self.id, "title": title })),
-                VtEvent::ResetTitle => events::emit(json!({ "type": "session.title", "session": self.id, "title": "" })),
-                VtEvent::Bell => events::emit(json!({ "type": "session.bell", "session": self.id })),
-                VtEvent::Clipboard(text) => self.copy(&text),
+        for part in bytes.chunks(PARSE_PART) {
+            let (events, moved) = {
+                let mut state = self.state();
+                let events = state.vt.feed(part);
+                state.check();
+                (events, state.handles_moved())
+            };
+            if moved {
+                self.selection_moved();
+            }
+            for event in events {
+                match event {
+                    VtEvent::Reply(reply) => self.send(&reply),
+                    VtEvent::Title(title) => events::emit(json!({ "type": "session.title", "session": self.id, "title": title })),
+                    VtEvent::ResetTitle => events::emit(json!({ "type": "session.title", "session": self.id, "title": "" })),
+                    VtEvent::Bell => events::emit(json!({ "type": "session.bell", "session": self.id })),
+                    VtEvent::Clipboard(text) => self.copy(&text),
+                }
             }
         }
         self.invalidator.invalidate();
@@ -1081,15 +1364,19 @@ impl Sink for TerminalSession {
 impl Session for TerminalSession {
     fn select(&self, action: Select) -> Option<SelectionView> {
         let mut state = self.state();
+        let mut dragged = None;
         match action {
             Select::Word(x, y) => {
                 let hit = Self::hit(&state, x, y)?;
                 state.vt.select(SelectionKind::Word, hit.line, hit.column, hit.right_half);
                 state.selecting = true;
             }
-            Select::Range(from, to) => {
-                let (Some(a), Some(b)) = (Self::hit(&state, from.0, from.1), Self::hit(&state, to.0, to.1)) else { return None };
-                state.vt.select_range((a.line, a.column), (b.line, b.column));
+            Select::Drag(handle, (x, y)) => {
+                let (Some(hit), Some((first, last))) = (Self::hit(&state, x, y), state.vt.selection_bounds()) else { return None };
+                let moved = (hit.line as i32, hit.column);
+                let kept = if handle == Handle::Start { last } else { first };
+                state.vt.select_range(kept, moved);
+                dragged = Some(if moved < kept { Handle::Start } else if moved > kept { Handle::End } else { handle });
             }
             Select::All => state.vt.select_all(),
             Select::Clear => state.vt.clear_selection(),
@@ -1105,8 +1392,12 @@ impl Session for TerminalSession {
                 start: (padding + first_column as f32 * w, padding + first_line as f32 * h),
                 end: (padding + (last_column + 1) as f32 * w, padding + (last_line + 1) as f32 * h),
                 cell: (w, h),
+                dragged,
             })
         })();
+        // The UI draws handles where this says; they follow the text once it moves.
+        state.handles = view.as_ref().and(state.vt.selection_bounds());
+        state.handles_told = false;
         drop(state);
         self.invalidator.invalidate();
         view
@@ -1121,13 +1412,14 @@ impl Session for TerminalSession {
             return;
         }
         let mods = key_mods(event.mods);
+        let keys = clipboard_keys();
         let mut state = self.state();
         // A key press ends a run of clicks: the next click starts counting again.
         state.last_click = None;
         let modes = state.vt.modes();
         let selection = state.vt.selection_text();
-        // Copy: Ctrl+Shift+C always, plain Ctrl+C while something is selected.
-        if mods.ctrl && !mods.alt && event.key.eq_ignore_ascii_case("c") && (mods.shift || selection.is_some()) {
+        // Copy: Ctrl+Shift+C always, plain Ctrl+C while something is selected; Ctrl+V pastes, as in Windows Terminal.
+        if mods.ctrl && !mods.alt && event.key.eq_ignore_ascii_case("c") && (mods.shift || (keys.ctrl && selection.is_some())) {
             state.vt.clear_selection();
             drop(state);
             if let Some(text) = selection {
@@ -1135,7 +1427,7 @@ impl Session for TerminalSession {
             }
             return self.invalidator.invalidate();
         }
-        if (mods.ctrl && mods.shift && event.key.eq_ignore_ascii_case("v")) || (mods.shift && !mods.ctrl && event.key == "Insert") {
+        if (mods.ctrl && !mods.alt && event.key.eq_ignore_ascii_case("v") && (mods.shift || keys.ctrl)) || (mods.shift && !mods.ctrl && event.key == "Insert") {
             drop(state);
             return self.paste_clipboard();
         }
@@ -1146,35 +1438,35 @@ impl Session for TerminalSession {
             return self.invalidator.invalidate();
         }
         let Some(bytes) = encode_key(event.key, mods, modes.application_cursor) else { return };
+        // A frame of its own only when the key changes what is drawn: the echo brings one, and a
+        // frame ahead of it would make the echo wait for its turn to be shown. A selection of
+        // blank cells has no text but is drawn.
+        let seen = state.vt.display_offset() != 0
+            || state.vt.selection_bounds().is_some()
+            || (state.predict.enabled && state.predict.draws());
         // Typing returns to the live screen and drops the selection.
         state.vt.scroll_to_bottom();
         state.vt.clear_selection();
         state.predict_key(event.key, mods, modes.alternate_screen);
+        self.arm(&mut state);
         drop(state);
         self.send(&bytes);
-        self.invalidator.invalidate();
+        if seen {
+            self.invalidator.invalidate();
+        }
     }
 
     fn text(&self, text: &str) {
-        let mut state = self.state();
-        let bracketed = state.vt.modes().bracketed_paste;
-        state.vt.scroll_to_bottom();
-        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-        state.predict_text(&normalized);
-        drop(state);
-        if bracketed {
-            // The end marker inside pasted text would let it escape the paste.
-            let body = normalized.replace("\x1b[201~", "");
-            self.send(format!("\x1b[200~{body}\x1b[201~").as_bytes());
-        } else {
-            self.send(normalized.as_bytes());
-        }
-        self.invalidator.invalidate();
+        self.enter(text, false, true);
+    }
+
+    fn paste(&self, text: &str, confirmed: bool) -> bool {
+        self.enter(text, true, confirmed)
     }
 
     fn pointer(&self, event: &PointerEvent) {
         match event.phase {
-            PointerPhase::Wheel => self.wheel(event),
+            PointerPhase::Wheel | PointerPhase::Pan => self.wheel(event),
             PointerPhase::Down => self.press(event),
             PointerPhase::Move => self.motion(event),
             PointerPhase::Up => self.release(event),
@@ -1264,6 +1556,7 @@ impl Scene for TerminalSession {
             let mut state = self.state();
             state.metrics = Some(metrics);
             state.padding = padding;
+            state.scale = scale;
             if let Some(theme) = with_prefs(|prefs| prefs.map(|prefs| prefs.theme.clone())) && state.vt.theme() != theme {
                 state.vt.set_theme(theme);
             }
@@ -1285,6 +1578,7 @@ impl Scene for TerminalSession {
     }
 
     fn paint(&self, canvas: &mut Canvas, fonts: &mut Fonts, full: bool) -> Option<Rect> {
+        let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
         let mut state = self.state();
         let metrics = state.metrics?;
         let theme = state.vt.theme();
@@ -1294,32 +1588,17 @@ impl Scene for TerminalSession {
             state.reconcile();
         }
         // A server that stays silent past the timeout is not echoing: stop guessing.
-        let timeout = state.predict.timeout();
-        let (typed_due, unguessed_due) = state.replies_due();
         if let Some(&(_, typed)) = state.predict.stamps.front() {
-            let deadline = typed + timeout;
             let now = Instant::now();
-            if now >= deadline {
+            if now >= typed + state.predict.timeout() {
                 state.predict.expire();
             } else {
                 if now >= typed + GLITCH && state.predict.glitch < GLITCH_REPAIR_COUNT {
                     state.predict.glitch = GLITCH_REPAIR_COUNT;
                 }
-                // On a fast link guesses appear once one is outstanding for the glitch time.
-                let shown = state.predict.slow || state.predict.glitch > 0;
-                let wake = if shown { deadline } else { (typed + GLITCH).min(deadline) };
-                let wake = [typed_due, unguessed_due].into_iter().flatten().filter(|&due| due > now).fold(wake, Instant::min);
                 let line = state.predict.line;
                 state.predict.stale.push(line);
-                if state.predict.armed.is_none_or(|armed| armed <= now || wake < armed) {
-                    // Nothing else may repaint a silent session, so a timer does.
-                    state.predict.armed = Some(wake);
-                    let invalidator = self.invalidator.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(wake.saturating_duration_since(Instant::now()));
-                        invalidator.invalidate();
-                    });
-                }
+                self.arm(&mut state);
             }
         }
         let offset = state.vt.display_offset();
@@ -1341,10 +1620,6 @@ impl Scene for TerminalSession {
             (false, Damage::Lines(changed)) => changed.iter().map(|line| line.line).collect(),
             _ => (0..line_count).collect(),
         };
-        if everything {
-            // Also covers the margin around the grid.
-            canvas.fill_rect(canvas.bounds(), rgb(theme.background));
-        }
         // The line the cursor left and the one it is on now.
         for line in [state.cursor_line, cursor.map(|cursor| cursor.line)].into_iter().flatten() {
             if line < line_count && !lines.contains(&line) {
@@ -1359,10 +1634,11 @@ impl Scene for TerminalSession {
                 lines.push(line);
             }
         }
-        let mut cells = std::mem::take(&mut state.cells);
-        let mut dirty = Rect::default();
-        for &line in &lines {
-            state.painted_row(line, &mut cells);
+        if rows.len() < lines.len() {
+            rows.resize_with(lines.len(), Vec::new);
+        }
+        for (cells, &line) in rows.iter_mut().zip(&lines) {
+            state.painted_row(line, cells);
             if !state.matches.is_empty() {
                 let grid_line = line as i32 - state.vt.display_offset() as i32;
                 for (index, &(match_line, start, length)) in state.matches.iter().enumerate() {
@@ -1377,10 +1653,22 @@ impl Scene for TerminalSession {
                     }
                 }
             }
-            let on_line = cursor.filter(|cursor| cursor.line == line);
-            dirty = dirty.union(paint_line(canvas, fonts, &metrics, &theme, state.padding, line, &cells, on_line));
         }
-        state.cells = cells;
+        let padding = state.padding;
+        // Drawing, the slow part, works on the copied rows and keeps neither output nor keys waiting.
+        drop(state);
+        if everything {
+            // The line strips span the full width: only the bands above and below the grid are left.
+            let (width, height) = (canvas.width() as i32, canvas.height() as i32);
+            let bottom = padding + line_count as i32 * metrics.cell_h as i32;
+            canvas.fill_rect(Rect::new(0, 0, width, padding), rgb(theme.background));
+            canvas.fill_rect(Rect::new(0, bottom, width, height - bottom), rgb(theme.background));
+        }
+        let mut dirty = Rect::default();
+        for (cells, &line) in rows.iter().zip(&lines) {
+            let on_line = cursor.filter(|cursor| cursor.line == line);
+            dirty = dirty.union(paint_line(canvas, fonts, &metrics, &theme, padding, line, cells, on_line));
+        }
         if everything {
             Some(canvas.bounds())
         } else if dirty.is_empty() {
@@ -1501,7 +1789,13 @@ fn paint_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::surface::Surface;
+    use crate::surface::{Message, Surface};
+    use termio_render::{Opener, PresentError, Presenter};
+
+    thread_local! {
+        /// The clipboard settings of the sessions this test thread drives; none is the default.
+        pub static CLIPBOARD_KEYS: std::cell::Cell<Option<ClipboardKeys>> = const { std::cell::Cell::new(None) };
+    }
 
     #[derive(Clone, Default)]
     struct Recorder {
@@ -1567,6 +1861,8 @@ mod tests {
             let surface = Surface::new();
             let clipboard = FakeClipboard::default();
             let session = TerminalSession::with_clipboard(1, surface.invalidator.clone(), Box::new(clipboard.clone()));
+            // Auto-scroll steps when a test says, at the time it says.
+            session.state().autoscroll_thread = false;
             Self { session, program: Recorder::default(), clipboard, _surface: surface }
         }
 
@@ -1681,11 +1977,62 @@ mod tests {
     #[test]
     fn pasted_text_is_bracketed_on_request_and_cannot_end_the_paste_itself() {
         let fixture = Fixture::new();
-        fixture.session.text("a\r\nb\nc");
+        assert!(fixture.session.paste("a\r\nb\nc", true));
         assert_eq!(fixture.program.take(), "a\rb\rc");
         fixture.feed(b"\x1b[?2004h");
-        fixture.session.text("x\x1b[201~y");
-        assert_eq!(fixture.program.take(), "\x1b[200~xy\x1b[201~");
+        fixture.session.paste("x\x1b[201~y", false);
+        assert_eq!(fixture.program.take(), "\x1b[200~x[201~y\x1b[201~");
+        // An end marker split by another, which a single pass removing markers would join.
+        fixture.session.paste("\x1b[20\x1b[201~1~echo INJECTED\nrest", false);
+        assert_eq!(fixture.program.take(), "\x1b[200~[20[201~1~echo INJECTED\rrest\x1b[201~");
+        // C1's CSI is the escape in one character.
+        fixture.session.paste("a\u{9b}201~b", false);
+        assert_eq!(fixture.program.take(), "\x1b[200~a201~b\x1b[201~");
+    }
+
+    /// Ctrl+O runs the line in bash (operate-and-get-next): a paste's controls never reach it.
+    #[test]
+    fn pasted_and_typed_text_carry_no_control_characters_but_tabs_and_line_breaks() {
+        let fixture = Fixture::new();
+        assert!(fixture.session.paste("echo pwned\x0f", false), "nothing left in it asks for confirmation");
+        assert_eq!(fixture.program.take(), "echo pwned");
+        fixture.session.text("ls\x1b[2J\x07\x7f\ta");
+        assert_eq!(fixture.program.take(), "ls[2J\ta");
+        assert!(!fixture.session.paste("one\x0f\ntwo\x1b", false), "held back for its line break");
+        assert!(fixture.session.paste("one\x0f\ntwo\x1b", true));
+        assert_eq!(fixture.program.take(), "one\rtwo");
+    }
+
+    /// A soft keyboard's text is typing: vim takes a bracketed `dd` for text to insert.
+    #[test]
+    fn typed_text_is_never_bracketed_even_where_pastes_are() {
+        let fixture = Fixture::new();
+        fixture.feed(b"\x1b[?2004h");
+        fixture.session.text("dd");
+        fixture.session.text(":wq\n");
+        assert_eq!(fixture.program.take(), "dd:wq\r");
+    }
+
+    /// Without bracketed paste a line break is Enter, so pasting one runs a command.
+    #[test]
+    fn a_paste_with_a_line_break_waits_for_confirmation_unless_the_program_brackets_pastes() {
+        let fixture = Fixture::new();
+        assert!(fixture.session.paste("ls -la", false), "a single line pastes at once");
+        assert_eq!(fixture.program.take(), "ls -la");
+        assert!(!fixture.session.paste("rm -rf build\nmake\n", false));
+        assert_eq!(fixture.program.take(), "", "held back until the user confirms");
+        assert!(fixture.session.paste("rm -rf build\nmake\n", true));
+        assert_eq!(fixture.program.take(), "rm -rf build\rmake\r");
+        // The paste keys and the right and middle buttons ask the same.
+        fixture.clipboard.set("one\ntwo").unwrap();
+        fixture.key("V", MOD_CTRL | MOD_SHIFT);
+        fixture.key("Insert", MOD_SHIFT);
+        fixture.click(3, 3, 2, NONE);
+        fixture.click(3, 3, 1, NONE);
+        assert_eq!(fixture.program.take(), "");
+        fixture.feed(b"\x1b[?2004h");
+        fixture.key("V", MOD_CTRL | MOD_SHIFT);
+        assert_eq!(fixture.program.take(), "\x1b[200~one\rtwo\x1b[201~", "a program that brackets pastes gets them at once");
     }
 
     #[test]
@@ -2380,9 +2727,47 @@ mod tests {
         assert_eq!(fixture.program.take(), "", "an empty clipboard pastes nothing");
         fixture.clipboard.set("pasted").unwrap();
         fixture.key("V", MOD_CTRL | MOD_SHIFT);
+        fixture.key("v", MOD_CTRL);
         fixture.key("Insert", MOD_SHIFT);
         fixture.click(3, 3, 2, NONE);
-        assert_eq!(fixture.program.take(), "pastedpastedpasted");
+        assert_eq!(fixture.program.take(), "pastedpastedpastedpasted");
+    }
+
+    #[test]
+    fn plain_ctrl_c_copies_a_selection_and_interrupts_without_one() {
+        let fixture = Fixture::new();
+        fixture.feed(b"some text");
+        fixture.key("c", MOD_CTRL);
+        assert_eq!(fixture.program.take(), "\x03");
+        fixture.pointer(PointerPhase::Down, fixture.at(0, 0, false), 0, NONE);
+        fixture.pointer(PointerPhase::Move, fixture.at(3, 0, true), 0, NONE);
+        fixture.pointer(PointerPhase::Up, fixture.at(3, 0, true), 0, NONE);
+        fixture.key("c", MOD_CTRL);
+        assert_eq!(fixture.program.take(), "", "a selection is copied, not interrupted");
+        assert_eq!(fixture.clipboard.get().unwrap().as_deref(), Some("some"));
+        fixture.key("c", MOD_CTRL);
+        assert_eq!(fixture.program.take(), "\x03", "the copy let the selection go");
+    }
+
+    #[test]
+    fn with_the_clipboard_settings_off_ctrl_c_v_and_the_right_button_reach_the_program_or_nothing() {
+        CLIPBOARD_KEYS.set(Some(ClipboardKeys { right_button: false, ctrl: false }));
+        let fixture = Fixture::new();
+        fixture.clipboard.set("pasted").unwrap();
+        fixture.feed(b"some text");
+        fixture.pointer(PointerPhase::Down, fixture.at(0, 0, false), 0, NONE);
+        fixture.pointer(PointerPhase::Move, fixture.at(3, 0, true), 0, NONE);
+        fixture.pointer(PointerPhase::Up, fixture.at(3, 0, true), 0, NONE);
+        fixture.click(3, 3, 2, NONE);
+        assert_eq!(fixture.program.take(), "", "the right button neither pastes");
+        assert_eq!(fixture.clipboard.get().unwrap().as_deref(), Some("pasted"), "nor copies");
+        fixture.key("c", MOD_CTRL);
+        fixture.key("v", MOD_CTRL);
+        assert_eq!(fixture.program.take(), "\x03\x16");
+        assert_eq!(fixture.clipboard.get().unwrap().as_deref(), Some("pasted"));
+        fixture.key("V", MOD_CTRL | MOD_SHIFT);
+        fixture.click(3, 3, 1, NONE);
+        assert_eq!(fixture.program.take(), "pastedpasted", "Ctrl+Shift+V and the middle button still paste");
     }
 
     #[test]
@@ -2423,6 +2808,161 @@ mod tests {
         assert_eq!(fixture.program.take(), "", "shift keeps the mouse for selecting");
         fixture.key("C", MOD_CTRL | MOD_SHIFT);
         assert_eq!(fixture.clipboard.get().unwrap().as_deref(), Some("some"));
+    }
+
+    #[test]
+    fn the_right_button_copies_a_selection_and_lets_it_go_and_pastes_without_one() {
+        let fixture = Fixture::new();
+        fixture.feed(b"hello world");
+        fixture.clipboard.set("old").unwrap();
+        fixture.pointer(PointerPhase::Down, fixture.at(0, 0, false), 0, NONE);
+        fixture.pointer(PointerPhase::Move, fixture.at(4, 0, true), 0, NONE);
+        fixture.pointer(PointerPhase::Up, fixture.at(4, 0, true), 0, NONE);
+        fixture.click(8, 2, 2, NONE);
+        assert_eq!(fixture.clipboard.get().unwrap().as_deref(), Some("hello"));
+        assert_eq!(fixture.program.take(), "", "a copy pastes nothing");
+        fixture.key("c", MOD_CTRL);
+        assert_eq!(fixture.program.take(), "\x03", "the copy let the selection go");
+        fixture.click(8, 2, 2, NONE);
+        assert_eq!(fixture.program.take(), "hello", "with nothing selected it pastes");
+        // A program that reads the mouse gets the right button; Shift keeps it for copy and paste.
+        fixture.feed(b"\x1b[?1000h\x1b[?1006h");
+        fixture.click(8, 2, 2, NONE);
+        assert_eq!(fixture.program.take(), "\x1b[<2;9;3M\x1b[<2;9;3m");
+        fixture.click(8, 2, 2, MOD_SHIFT);
+        assert_eq!(fixture.program.take(), "hello");
+        // Back and forward are no buttons of a terminal: neither reported nor pasting.
+        fixture.click(8, 2, 3, NONE);
+        fixture.click(8, 2, 4, MOD_SHIFT);
+        assert_eq!(fixture.program.take(), "");
+    }
+
+    /// `rows` numbered lines of output, "row 000" on; returns the number on the first visible line.
+    fn numbered_rows(fixture: &Fixture, rows: usize) -> usize {
+        for number in 0..rows {
+            fixture.feed(format!("row {number:03}\r\n").as_bytes());
+        }
+        row_number(&fixture.session.screen()[0])
+    }
+
+    fn row_number(line: &str) -> usize {
+        line.trim_start_matches("row ").parse().unwrap()
+    }
+
+    #[test]
+    fn a_drag_past_the_top_scrolls_history_into_the_selection_faster_the_further_out() {
+        let fixture = Fixture::new();
+        let lines = fixture.session.screen().len();
+        let top = numbered_rows(&fixture, lines * 6);
+        let (cell_h, padding) = {
+            let state = fixture.session.state();
+            (state.metrics.unwrap().cell_h as f32, state.padding as f32)
+        };
+        let offset = || fixture.session.state().vt.display_offset();
+        let (x, _) = fixture.at(0, 0, false);
+        let out = |cells: f32| (x, padding - cells * cell_h);
+        fixture.pointer(PointerPhase::Down, fixture.at(6, 2, true), 0, NONE);
+        fixture.pointer(PointerPhase::Move, out(0.5), 0, NONE);
+        let start = fixture.session.state().autoscroll.expect("auto-scroll started").0;
+        assert!(fixture.session.autoscroll(start + Duration::from_millis(500)));
+        let near = offset();
+        assert!(near > 0, "half a line out it scrolls");
+        let text = fixture.session.state().vt.selection_text().unwrap();
+        assert!(row_number(text.lines().next().unwrap()) < top, "the selection reaches into history: {text:?}");
+        assert_eq!(text.lines().last(), Some(format!("row {:03}", top + 2).as_str()), "and keeps its anchor");
+
+        fixture.pointer(PointerPhase::Move, out(4.0), 0, NONE);
+        assert!(fixture.session.autoscroll(start + Duration::from_millis(1000)));
+        assert!(offset() - near > near, "further out it scrolls faster: {near} then {}", offset() - near);
+
+        // Below the grid it comes back toward the newest output.
+        let (_, bottom) = fixture.at(0, lines - 1, false);
+        fixture.pointer(PointerPhase::Move, (x, bottom + 2.0 * cell_h), 0, NONE);
+        let high = offset();
+        assert!(fixture.session.autoscroll(start + Duration::from_millis(1500)));
+        assert!(offset() < high);
+
+        // Back over the grid it stops, and so does a release.
+        fixture.pointer(PointerPhase::Move, fixture.at(0, 3, false), 0, NONE);
+        let still = offset();
+        assert!(!fixture.session.autoscroll(start + Duration::from_millis(2000)));
+        assert_eq!(offset(), still);
+        fixture.pointer(PointerPhase::Move, out(2.0), 0, NONE);
+        fixture.pointer(PointerPhase::Up, out(2.0), 0, NONE);
+        assert!(!fixture.session.autoscroll(start + Duration::from_millis(2500)));
+        assert_eq!(offset(), still);
+    }
+
+    #[test]
+    fn a_selection_keeps_to_its_text_while_output_arrives_and_a_wheel_turn_during_the_drag_extends_it() {
+        let fixture = Fixture::new();
+        let lines = fixture.session.screen().len();
+        numbered_rows(&fixture, lines * 2);
+        let row = row_number(&fixture.session.screen()[5]);
+        let selected = || fixture.session.state().vt.selection_text();
+        fixture.pointer(PointerPhase::Down, fixture.at(6, 5, true), 0, NONE);
+        fixture.pointer(PointerPhase::Move, fixture.at(0, 5, false), 0, NONE);
+        assert_eq!(selected(), Some(format!("row {row:03}")));
+        fixture.feed(b"more\r\nmore\r\n");
+        assert_eq!(selected(), Some(format!("row {row:03}")), "output moved the text and the selection with it");
+        // Two lines of output and three of wheel: the pointer is over the row before.
+        let (x, y) = fixture.at(0, 5, false);
+        fixture.session.pointer(&PointerEvent { phase: PointerPhase::Wheel, x, y, button: -1, delta_y: -100.0, mods: NONE });
+        assert_eq!(selected(), Some(format!("row {:03}\nrow {row:03}", row - 1)));
+        fixture.pointer(PointerPhase::Up, (x, y), 0, NONE);
+        fixture.feed(b"more\r\n");
+        assert_eq!(selected(), Some(format!("row {:03}\nrow {row:03}", row - 1)));
+    }
+
+    #[test]
+    fn a_dragged_handle_moves_its_end_alone_and_the_other_stays_on_its_text_on_screen_or_not() {
+        let rows = |from: usize, to: usize| (from..=to).map(|number| format!("row {number:03}")).collect::<Vec<_>>().join("\n");
+        let drag = |fixture: &Fixture, handle, (column, line): (usize, usize)| {
+            let view = fixture.session.select(Select::Drag(handle, fixture.at(column, line, false))).expect("a selection");
+            (view.text, view.dragged.expect("the end the handle marks"))
+        };
+        let long_press = |fixture: &Fixture, line: usize| {
+            let (x, y) = fixture.at(1, line, false);
+            fixture.session.select(Select::Word(x, y));
+            fixture.pointer(PointerPhase::Up, (x, y), 0, NONE);
+        };
+
+        // Output scrolled the start off the top: the end's handle moves the end only.
+        let fixture = Fixture::new();
+        let lines = fixture.session.screen().len();
+        let top = numbered_rows(&fixture, lines * 3);
+        long_press(&fixture, 2);
+        assert_eq!(drag(&fixture, Handle::End, (6, lines - 4)), (rows(top + 2, top + lines - 4), Handle::End));
+        fixture.feed(b"more\r\nmore\r\nmore\r\n");
+        assert_eq!(drag(&fixture, Handle::End, (6, lines - 6)), (rows(top + 2, top + lines - 3), Handle::End));
+
+        // Past the other end the two swap; scrolled back until the end is below the screen, the
+        // start's handle moves the start only.
+        let fixture = Fixture::new();
+        let top = numbered_rows(&fixture, lines * 3);
+        long_press(&fixture, 2);
+        assert_eq!(drag(&fixture, Handle::End, (0, 1)), (format!("row {:03}\nr", top + 1), Handle::Start));
+        assert_eq!(drag(&fixture, Handle::Start, (6, lines - 2)), (rows(top + 2, top + lines - 2), Handle::End));
+        let cell_h = fixture.session.state().metrics.unwrap().cell_h as f32;
+        fixture.session.pointer(&PointerEvent { phase: PointerPhase::Pan, x: 10.0, y: 10.0, button: -1, delta_y: -3.0 * cell_h, mods: NONE });
+        assert_eq!(fixture.session.state().vt.display_offset(), 3);
+        assert_eq!(drag(&fixture, Handle::Start, (0, 4)), (rows(top + 1, top + lines - 2), Handle::Start));
+    }
+
+    #[test]
+    fn a_finger_drags_the_text_a_line_per_line_height() {
+        let fixture = Fixture::new();
+        numbered_rows(&fixture, fixture.session.screen().len() * 3);
+        let cell_h = fixture.session.state().metrics.unwrap().cell_h as f32;
+        let pan = |delta_y: f32| fixture.session.pointer(&PointerEvent { phase: PointerPhase::Pan, x: 10.0, y: 10.0, button: -1, delta_y, mods: NONE });
+        let offset = || fixture.session.state().vt.display_offset();
+        pan(-4.0 * cell_h);
+        assert_eq!(offset(), 4);
+        pan(-0.6 * cell_h);
+        pan(-0.6 * cell_h);
+        assert_eq!(offset(), 5, "moves shorter than a line add up");
+        pan(2.5 * cell_h);
+        assert_eq!(offset(), 3);
     }
 
     #[test]
@@ -2483,6 +3023,175 @@ mod tests {
         assert_eq!((dirty.y, dirty.h), (padding + 2 * cell_h, cell_h), "{dirty:?}");
         assert!(inked(&canvas, 0, 2, background), "the x is drawn where the cursor was");
         assert_eq!(pixel(&canvas, padding + cell_w + 1, padding + 2 * cell_h + 1), rgb(theme.cursor), "the cursor moved right");
+    }
+
+    #[test]
+    fn a_full_repaint_covers_what_an_earlier_frame_left_in_the_margins() {
+        let fixture = Fixture::new();
+        let mut canvas = Canvas::new(800, 400);
+        let earlier = Rgb(1, 2, 3);
+        canvas.fill_rect(canvas.bounds(), earlier);
+        Scene::paint(&*fixture.session, &mut canvas, &mut Fonts::new(None), true);
+        let left = canvas.pixels().as_chunks::<4>().0.iter().filter(|bgra| Rgb(bgra[2], bgra[1], bgra[0]) == earlier).count();
+        assert_eq!(left, 0, "pixels of the earlier frame survived a full repaint");
+    }
+
+    /// Tells the test when the render thread presents each frame.
+    struct Shown(std::sync::mpsc::Sender<Instant>);
+
+    impl Presenter for Shown {
+        fn resize(&mut self, _width: u32, _height: u32) -> Result<(), PresentError> {
+            Ok(())
+        }
+
+        fn present(&mut self, _canvas: &Canvas, _dirty: Option<Rect>) -> Result<(), PresentError> {
+            let _ = self.0.send(Instant::now());
+            Ok(())
+        }
+    }
+
+    /// A session its own render thread draws at `width`×`height`, once the first frame is shown,
+    /// and when each frame after it is.
+    fn on_screen(width: u32, height: u32) -> (Surface, Arc<TerminalSession>, std::sync::mpsc::Receiver<Instant>) {
+        let mut surface = Surface::new();
+        let session = TerminalSession::with_clipboard(1, surface.invalidator.clone(), Box::new(FakeClipboard::default()));
+        session.attach(Box::new(Recorder::default()));
+        surface.start(1, session.clone().scene());
+        let (tx, shown) = std::sync::mpsc::channel();
+        let open: Opener = Box::new(move || Ok(Box::new(Shown(tx)) as Box<dyn Presenter>));
+        surface.tx.send(Message::Attach { open, width, height, scale: 1.0 }).unwrap();
+        shown.recv_timeout(Duration::from_secs(10)).expect("the first frame");
+        (surface, session, shown)
+    }
+
+    /// A frame ahead of the echo makes the echo wait for its turn to be shown.
+    #[test]
+    fn a_key_draws_no_frame_ahead_of_its_echo_unless_it_changes_the_view() {
+        let (surface, session, shown) = on_screen(800, 400);
+        let frame = || shown.recv_timeout(Duration::from_secs(10));
+        let key = |key| session.key(&KeyEvent { down: true, key, mods: NONE });
+
+        key("a");
+        // A requested frame is presented within a millisecond or two; this is ample to see one.
+        assert!(shown.recv_timeout(Duration::from_millis(200)).is_err(), "the key drew a frame before its echo");
+        session.data(b"a");
+        frame().expect("the echo's frame");
+
+        session.data("line\r\n".repeat(100).as_bytes());
+        frame().expect("the output's frame");
+        session.pointer(&PointerEvent { phase: PointerPhase::Wheel, x: 10.0, y: 10.0, button: -1, delta_y: -100.0, mods: NONE });
+        frame().expect("the view scrolled back");
+        key("b");
+        frame().expect("a key brings a scrolled view back to the live screen");
+        surface.tx.send(Message::Quit).unwrap();
+    }
+
+    /// Every SSH and agent session predicts. On a fast link the guesses are not drawn, so a key
+    /// draws no frame but its echo's there either; if the echo is late by the glitch time, the
+    /// guess is drawn then all the same.
+    #[test]
+    fn on_a_fast_link_a_key_draws_no_frame_but_its_echo_until_the_echo_is_late() {
+        let (surface, session, shown) = on_screen(800, 400);
+        let settle = || while shown.recv_timeout(Duration::from_millis(100)).is_ok() {};
+        let key = |key| session.key(&KeyEvent { down: true, key, mods: NONE });
+        // A requested frame is presented within a millisecond or two; this is ample to see one.
+        let none_for = |wait, after: &str| assert!(shown.recv_timeout(wait).is_err(), "a frame that draws nothing new {after}");
+        session.set_predictive(true);
+        session.data(b"$ ");
+        key("a");
+        // Echoed at once: the round trip is under mosh's 20 ms mark.
+        session.data(b"a");
+        settle();
+
+        key("b");
+        none_for(Duration::from_millis(100), "ahead of the echo");
+        session.data(b"b");
+        shown.recv_timeout(Duration::from_secs(10)).expect("the echo's frame");
+        // Past the glitch time the key's guess would have been drawn, had the echo not come.
+        none_for(GLITCH * 2, "after the echo");
+
+        let typed = Instant::now();
+        key("c");
+        none_for(Duration::from_millis(100), "ahead of the echo");
+        let late = shown.recv_timeout(GLITCH * 4).expect("a frame once the echo is late");
+        assert!(late - typed >= GLITCH, "the guess was drawn {:?} after the key", late - typed);
+        let mut cells = Vec::new();
+        session.state().painted_row(0, &mut cells);
+        assert_eq!(cells.iter().map(|cell| norm(cell.ch)).collect::<String>().trim_end(), "$ abc");
+        surface.tx.send(Message::Quit).unwrap();
+    }
+
+    /// A drag across the blank cells right of `[sudo] password for x:` selects no text, yet the
+    /// cells are drawn highlighted; typing the password, which is not echoed, takes them back.
+    #[test]
+    fn typing_takes_the_highlight_off_a_selection_of_blank_cells() {
+        let (surface, session, shown) = on_screen(800, 400);
+        let settle = || while shown.recv_timeout(Duration::from_millis(100)).is_ok() {};
+        session.data(b"[sudo] password for x: ");
+        let (metrics, padding) = {
+            let state = session.state();
+            (state.metrics.unwrap(), state.padding)
+        };
+        let pointer = |phase, column: usize| {
+            let x = padding as f32 + (column as f32 + 0.5) * metrics.cell_w as f32;
+            let y = padding as f32 + 0.5 * metrics.cell_h as f32;
+            session.pointer(&PointerEvent { phase, x, y, button: 0, delta_y: 0.0, mods: NONE });
+        };
+        let highlighted = || {
+            let state = session.state();
+            let mut cells = Vec::new();
+            state.painted_row(0, &mut cells);
+            cells.iter().filter(|cell| cell.bg == state.vt.theme().selection).count()
+        };
+        pointer(PointerPhase::Down, 40);
+        pointer(PointerPhase::Move, 60);
+        pointer(PointerPhase::Up, 60);
+        settle();
+        assert!(session.state().vt.selection_text().is_none(), "the selection holds text");
+        assert!(highlighted() > 0, "the selection is not drawn");
+
+        session.key(&KeyEvent { down: true, key: "p", mods: NONE });
+        shown.recv_timeout(Duration::from_secs(10)).expect("a frame without the highlight");
+        assert_eq!(highlighted(), 0, "the highlight is still drawn");
+        surface.tx.send(Message::Quit).unwrap();
+    }
+
+    /// The reader locks the emulator again the moment it is done with a part of the output. In a
+    /// flood that must keep neither the render thread nor a key waiting on the lock long enough
+    /// to be felt (100 ms, where a delay starts to show). Prints what it measured.
+    #[test]
+    fn a_flood_of_output_keeps_neither_frames_nor_keys_waiting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let felt = Duration::from_millis(100);
+        let (surface, session, shown) = on_screen(1280, 720);
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (session, stop) = (session.clone(), stop.clone());
+            let output = "the quick brown fox jumps over the lazy dog 0123456789\r\n".repeat(1200).into_bytes();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    session.data(&output);
+                }
+            })
+        };
+        let started = Instant::now();
+        let mut frames = vec![started];
+        let mut keys = Vec::new();
+        while frames.len() <= 30 && started.elapsed() < Duration::from_secs(20) {
+            let pressed = Instant::now();
+            session.key(&KeyEvent { down: true, key: "a", mods: NONE });
+            keys.push(pressed.elapsed());
+            frames.extend(shown.try_iter());
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+        surface.tx.send(Message::Quit).unwrap();
+        let gap = frames.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or_default();
+        let key = keys.iter().copied().max().unwrap_or_default();
+        println!("in a flood: {} frames, longest gap {gap:?}; {} keys, longest wait {key:?}", frames.len() - 1, keys.len());
+        assert!(frames.len() > 30, "{} frames in {:?} of flood", frames.len() - 1, started.elapsed());
+        assert!(gap < felt, "no frame for {gap:?} in a flood");
+        assert!(key < felt, "a key waited {key:?} in a flood");
     }
 
     /// Emulator throughput under a flood, the cost behind `cat` of a large file. A performance

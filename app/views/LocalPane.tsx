@@ -1,4 +1,4 @@
-import { Column, Pressable, Row, Scroll, Text, type Style } from "@tarve/core";
+import { Column, Pressable, Row, Text, type Style } from "@tarve/core";
 import { homedir } from "node:os";
 import { openLocalFile, refresh, revealLocal, ui, uploadFiles, type FilesInfo, type RemoteEntry } from "../state/store";
 import { folderHistory, forgetFolder, frequentFolders } from "../state/folderHistory";
@@ -9,6 +9,7 @@ import { Action, Dialog, Hint, IconAction, TextField, TextLine, dialogWidth, mon
 import { color, radius } from "../ui/tokens";
 import { compareNames, plural, t } from "../i18n";
 import { copyText, draggedEntries, dropHighlight, heldModifiers, openMenu, size, when, type MenuEntry } from "./Files";
+import { FileRows } from "./FileRows";
 
 const DOUBLE_CLICK_MS = 450;
 
@@ -19,14 +20,22 @@ export function differenceStyle(difference: Difference | undefined): Style {
   return { background: `${tone}26` };
 }
 
+const listedLocal = new WeakMap<LocalState, { entries: RemoteEntry[]; by: string; shown: RemoteEntry[] }>();
+
 /** The local entries as listed: hidden ones left out when asked, folders first, then by the sort column. */
 export function shownLocal(state: LocalState): RemoteEntry[] {
   const { key, desc } = state.sort;
+  // Listed again only when one of these changes, not on every render that draws the list.
+  const by = `${state.hideHidden} ${key} ${desc}`;
+  const last = listedLocal.get(state);
+  if (last?.entries === state.entries && last.by === by) return last.shown;
   const order = (a: RemoteEntry, b: RemoteEntry) =>
     key === "size" ? a.size - b.size : key === "modified" ? a.modified - b.modified : compareNames(a.name, b.name);
-  return state.entries
+  const shown = state.entries
     .filter(entry => !(state.hideHidden && entry.name.startsWith(".")))
     .sort((a, b) => Number(b.directory) - Number(a.directory) || (desc ? -order(a, b) : order(a, b)));
+  listedLocal.set(state, { entries: state.entries, by, shown });
+  return shown;
 }
 
 function selected(state: LocalState): RemoteEntry[] {
@@ -284,13 +293,16 @@ export function LocalPane({ files }: { files: FilesInfo }) {
         {...(state.path === "" ? {} : dropProps(files, "", state.path))}
         style={{ minHeight: 0, margin: 4, cursor: "default", radius: radius.control, borderWidth: 1, borderColor: listOver ? color.accent : "transparent", background: listOver ? color.accentSoft : "transparent" }}
       >
-        <Scroll flex={1}>
-          <Column gap={1} style={{ padding: { left: 4, right: 4, bottom: 16 } }}>
-            {shown.map((entry, index) => <LocalRow key={entry.name} files={files} entry={entry} index={index} difference={marks?.get(entry.name)} />)}
-            {state.error ? <Row style={{ padding: 16 }}><Hint tone="danger">{state.error}</Hint></Row> : null}
-            {shown.length === 0 && !state.error ? <Row style={{ padding: 16 }}><Text size={13} color={color.faint}>{t("This folder is empty.")}</Text></Row> : null}
-          </Column>
-        </Scroll>
+        {state.error ? <Row style={{ padding: { left: 20, right: 20, top: 16, bottom: 16 } }}><Hint tone="danger">{state.error}</Hint></Row> : null}
+        <FileRows
+          id={`local-rows-${files.id}`}
+          folder={state.path}
+          items={shown}
+          keyOf={entry => entry.name}
+          rowIds={`local-entry-${files.id}-`}
+          row={(entry, index) => <LocalRow files={files} entry={entry} index={index} difference={marks?.get(entry.name)} />}
+          empty={state.error ? null : <Row style={{ padding: { left: 20, right: 20, top: 16, bottom: 16 } }}><Text size={13} color={color.faint}>{t("This folder is empty.")}</Text></Row>}
+        />
       </Pressable>
       <Row align="center" gap={10} style={{ height: 28, shrink: 0, padding: { left: 16, right: 16 }, borderColor: color.line, borderWidth: { top: 1 } }}>
         <Text size={11.5} color={color.faint} style={{ flex: 1, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden", minWidth: 0 }}>{status}</Text>

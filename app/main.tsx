@@ -28,9 +28,10 @@ import { color, font, isLight } from "./ui/tokens";
 import { handleBack, middleClickTab, Root } from "./views/Shell";
 import { cancelPath, closeFileMenu, filesKey, pathKey, pointerModifiers, pressOutsidePath, pressPath } from "./views/Files";
 import { localPathKey, pressLocalPath } from "./views/LocalPane";
-import { forwardPointer, imeKey, sessionOfIme, sessionOfNode, touchPointer } from "./views/TerminalPane";
+import { imeKey, keysCovered, mousePointer, sessionOfIme, sessionOfNode, touchPointer } from "./views/TerminalPane";
 import { touch } from "./ui/kit";
 import { applyUpdate, checkUpdates, startUpdateChecks } from "./state/updates";
+import { device } from "./state/device";
 import { t } from "./i18n";
 import { actionFor, capturesKeys, recordKey } from "./state/shortcuts";
 import { settingsPage } from "./views/Settings";
@@ -40,8 +41,9 @@ import { settingsPage } from "./views/Settings";
  * the app goes to the background instead of ending, so open sessions survive.
  */
 function onCloseRequest(event: WindowCloseRequestEvent): void {
-  // The transfer queue is saved a moment after it changes; the last changes must not wait for a timer that never fires.
+  // The transfer queue and this device's history are saved a moment after they change; the last changes must not wait for a timer that never fires.
   saveQueues();
+  device.flush();
   if ((process.platform as string) !== "android") return;
   event.preventDefault();
   app.moveToBackground();
@@ -86,6 +88,8 @@ if (process.env.TERMIO_SMOKE_UPDATE) void checkUpdates(true).then(() => applyUpd
 // creates a vault there and opens a local terminal straight away.
 if (process.env.TERMIO_SMOKE) void createVault("termio-smoke-test", "termio-smoke-test").then(() => {
   if (process.env.TERMIO_SMOKE_THEME) saveAppearance({ theme: process.env.TERMIO_SMOKE_THEME });
+  // TERMIO_SMOKE_UI=1 walks the screens that draw core data instead, then exits (app/smoke.ts).
+  if (process.env.TERMIO_SMOKE_UI) return void import("./smoke").then(smoke => smoke.smokeScreens(app));
   // TERMIO_SMOKE_SSH="user:password@host:port" opens an SSH session instead, trusting its key.
   const ssh = /^([^:]+):([^@]+)@([^:]+):(\d+)$/.exec(process.env.TERMIO_SMOKE_SSH ?? "");
   if (ssh) {
@@ -220,7 +224,7 @@ app.onEvent(event => {
     // keys that type nothing (Enter, Backspace, arrows) as key events.
     const ime = sessionOfIme(event.id);
     if (ime !== undefined) {
-      if (imeKey(ime, event)) app.update();
+      imeKey(ime, event);
       return;
     }
     const session = focusedSession();
@@ -229,7 +233,7 @@ app.onEvent(event => {
     // the focus can still sit on what started the session (the quick-connect field, a host row),
     // hidden behind the tab, and that swallowed every key of a fresh SSH session.
     const free = event.id === null || typeof ui.active === "number" || sessionOfNode(event.id) !== undefined;
-    if (session !== undefined && free && !ui.paletteOpen && ui.prompts.length === 0) core().key(session, event);
+    if (session !== undefined && free && !keysCovered()) core().key(session, event);
   } else if (event.type === "pointer") {
     if (middleClickTab(event)) return;
     // Ctrl and Shift on a press pick several rows of the file list: its click event has no modifiers.
@@ -244,12 +248,10 @@ app.onEvent(event => {
       app.update();
     }
     const target = sessionOfNode(event.id);
-    if (target !== undefined) {
-      // Clicking into a pane of a split gives it the keyboard.
-      if (event.phase === "down") focusPane(target);
-      if (touch()) touchPointer(target, event.phase, event);
-      else forwardPointer(target, event.phase, event);
-    }
+    // Clicking into a pane of a split gives it the keyboard.
+    if (target !== undefined && event.phase === "down") focusPane(target);
+    if (!touch()) mousePointer(target, event.phase, event);
+    else touchPointer(target, event.phase, event);
   }
 });
 
@@ -260,4 +262,5 @@ await app.closed;
 // and the process must not exit 0 as if the user had closed it.
 if (app.error) console.error("[termio] the window ended with an error:", app.error);
 saveQueues();
+device.flush();
 process.exit(app.error ? 1 : 0);

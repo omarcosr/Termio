@@ -2,6 +2,7 @@ import { checkForUpdate, openExternal, type Update } from "@tarve/core";
 import type { canInstallUpdate, downloadUpdate, installUpdate } from "@tarve/core";
 import pkg from "../../package.json";
 import { refresh, saveQueues, toast } from "./store";
+import { device } from "./device";
 import { t } from "../i18n";
 
 /**
@@ -136,6 +137,7 @@ export async function applyUpdate(): Promise<void> {
     });
     // Installing ends this process to start the new version.
     saveQueues();
+    device.flush();
     installer.install(file);
   } catch (error) {
     updates.state = "error";

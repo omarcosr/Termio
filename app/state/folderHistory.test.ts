@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { folderHistory, forgetFolder, frequentFolders, HISTORY_KEPT, HISTORY_SHOWN, noteFolder } from "./folderHistory";
+import { folderHistory, forgetFolder, frequentFolders, HISTORY_KEPT, HISTORY_SHOWN, loadFolderHistory, noteFolder } from "./folderHistory";
 
 describe("folder history", () => {
   test("the most opened folders come first, the more recent on a tie, narrowed by the typed text", () => {
@@ -11,35 +11,43 @@ describe("folder history", () => {
     expect(frequentFolders(many)).toHaveLength(HISTORY_SHOWN);
   });
 
-  test("opening a folder counts it and saves the vault record; past the limit the least recent is forgotten", async () => {
+  test("opening a folder counts it and keeps the history on the device; past the limit the least recent is forgotten", () => {
     Object.assign(folderHistory, { remote: {}, local: {} });
-    const requests: unknown[] = [];
-    const put = async (request: unknown) => { requests.push(request); };
-    for (let index = 0; index < HISTORY_KEPT; index++) await noteFolder("remote", `/d${index}`, index, put);
-    await noteFolder("remote", "/d5", 100, put);
-    await noteFolder("remote", "/new", 101, put);
+    const kept: unknown[] = [];
+    const keep = (folders: unknown) => { kept.push(folders); };
+    for (let index = 0; index < HISTORY_KEPT; index++) noteFolder("remote", `/d${index}`, index, keep);
+    noteFolder("remote", "/d5", 100, keep);
+    noteFolder("remote", "/new", 101, keep);
     const saved = folderHistory.remote;
     expect(saved["/d5"]).toEqual({ count: 2, last: 100 });
     expect(saved["/new"]).toEqual({ count: 1, last: 101 });
     expect(saved["/d0"]).toBeUndefined();
     expect(Object.keys(saved)).toHaveLength(HISTORY_KEPT);
-    expect(requests.at(-1)).toEqual({ op: "records.put", kind: "settings", id: "folders", data: { visits: saved, local: {} } });
+    expect(kept.at(-1)).toEqual({ remote: saved, local: {} });
   });
 
-  test("local and remote folders keep apart histories in the same record", async () => {
+  test("local and remote folders keep apart histories, kept together", () => {
     Object.assign(folderHistory, { remote: { "/srv": { count: 1, last: 1 } }, local: {} });
-    const requests: unknown[] = [];
-    await noteFolder("local", "C:\\work", 5, async request => { requests.push(request); });
+    const kept: unknown[] = [];
+    noteFolder("local", "C:\\work", 5, folders => { kept.push(folders); });
     expect(frequentFolders(folderHistory.local)).toEqual(["C:\\work"]);
     expect(frequentFolders(folderHistory.remote)).toEqual(["/srv"]);
-    expect(requests).toEqual([{ op: "records.put", kind: "settings", id: "folders", data: { visits: { "/srv": { count: 1, last: 1 } }, local: { "C:\\work": { count: 1, last: 5 } } } }]);
+    expect(kept).toEqual([{ remote: { "/srv": { count: 1, last: 1 } }, local: { "C:\\work": { count: 1, last: 5 } } }]);
   });
 
-  test("a removed folder leaves the history and the saved record", async () => {
+  test("a removed folder leaves the history and what is kept", () => {
     Object.assign(folderHistory, { remote: { "/a": { count: 1, last: 1 }, "/b": { count: 2, last: 2 } }, local: {} });
-    const requests: unknown[] = [];
-    await forgetFolder("remote", "/a", async request => { requests.push(request); });
+    const kept: unknown[] = [];
+    forgetFolder("remote", "/a", folders => { kept.push(folders); });
     expect(frequentFolders(folderHistory.remote)).toEqual(["/b"]);
-    expect(requests).toEqual([{ op: "records.put", kind: "settings", id: "folders", data: { visits: { "/b": { count: 2, last: 2 } }, local: {} } }]);
+    expect(kept).toEqual([{ remote: { "/b": { count: 2, last: 2 } }, local: {} }]);
+  });
+
+  test("the history the core copied out of the vault is what the path fields offer", () => {
+    loadFolderHistory({ remote: { "/srv/www": { count: 3, last: 10 } }, local: { "C:\\work": { count: 1, last: 5 } } });
+    expect(frequentFolders(folderHistory.remote)).toEqual(["/srv/www"]);
+    expect(frequentFolders(folderHistory.local)).toEqual(["C:\\work"]);
+    loadFolderHistory(undefined);
+    expect([folderHistory.remote, folderHistory.local]).toEqual([{}, {}]);
   });
 });

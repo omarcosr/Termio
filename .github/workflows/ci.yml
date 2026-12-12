@@ -88,8 +88,14 @@ jobs:
           & $tjs --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           "TARVE_TXIKI=$tjs" >> $env:GITHUB_ENV
+      # The unit tests again, on the runtime the app ships with.
+      - run: bun run test:txiki
       # The core is already built above: only the executable is left.
       - run: bun x tarve build app/desktop.tsx --runtime txiki --outfile dist/Termio.exe
+      # The executable itself draws the screens fed by core data, in both languages.
+      - run: bun run check:smoke dist/Termio.exe
+        env:
+          TARVE_RENDERER: cpu
       # The standard Tarve installer (wizard, shortcuts, Apps & features, Uninstall.exe).
       - run: bun x tarve package dist/Termio.exe --format setup --entry app/desktop.tsx --out dist/setup
       - uses: actions/upload-artifact@v4
@@ -98,6 +104,58 @@ jobs:
           path: |
             dist/Termio.exe
             dist/setup/*.exe
+
+  # Signed with the release key when its secrets reach the job: a fresh runner's debug key differs
+  # on every run, and Android refuses to install over an APK signed with another key.
+  android:
+    runs-on: ubuntu-latest
+    needs: agent-linux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'patches/**') }}
+          restore-keys: bun-${{ runner.os }}-
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: termio-agent-linux-x64
+          path: dist/agent-download
+      - run: mkdir -p dist/agent && mv dist/agent-download/termio-agent dist/agent/termio-agent-linux-x64
+      - run: echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+      - run: cargo ndk -t arm64-v8a build --release -p termio-core
+      - name: Build the APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          TARVE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.TARVE_ANDROID_KEYSTORE_PASSWORD }}
+          TARVE_ANDROID_KEY_ALIAS: ${{ secrets.TARVE_ANDROID_KEY_ALIAS || 'release' }}
+          TARVE_ANDROID_KEY_PASSWORD: ${{ secrets.TARVE_ANDROID_KEY_PASSWORD || secrets.TARVE_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            export TARVE_ANDROID_KEYSTORE="$RUNNER_TEMP/release.jks"
+          fi
+          bun x tarve build app/main.tsx --target android-arm64 --outfile dist/Termio.apk
+          rm -f "$RUNNER_TEMP/release.jks"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: termio-android-arm64
+          path: dist/Termio.apk
 
   agent-linux:
     runs-on: ubuntu-latest

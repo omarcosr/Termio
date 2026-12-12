@@ -71,6 +71,10 @@ export const pt = {
   "Underline": "Sublinhado",
   "Padding": "Margem",
   "Space between the text and the edge of the pane.": "Espaço entre o texto e a borda do painel.",
+  "Right button copies and pastes": "Botão direito copia e cola",
+  "With text selected it copies it; with nothing selected it pastes. In programs that use the mouse, hold Shift.": "Com texto selecionado, copia; sem seleção, cola. Em programas que usam o mouse, segure Shift.",
+  "Ctrl+C and Ctrl+V copy and paste": "Ctrl+C e Ctrl+V copiam e colam",
+  "Ctrl+C copies only while text is selected; otherwise it interrupts the program. Off: both go to the program. Ctrl+Shift+C and Ctrl+Shift+V always copy and paste.": "Ctrl+C só copia com texto selecionado; sem seleção, interrompe o programa. Desligado: os dois vão para o programa. Ctrl+Shift+C e Ctrl+Shift+V sempre copiam e colam.",
   "Unlock with fingerprint": "Desbloquear com digital",
   "The vault password is sealed by this phone's secure hardware; your fingerprint or screen lock opens it.": "A senha do cofre fica selada pelo hardware seguro deste celular; sua digital ou o bloqueio de tela a abre.",
   "Local shell": "Shell local",
@@ -613,6 +617,8 @@ export const pt = {
   "Open files": "Abrir arquivos",
   "Close pane": "Fechar painel",
   "Agent ready: reconnect to resume": "Agente pronto: reconecte para retomar a sessão",
+  "Agent unavailable": "Agente indisponível",
+  "The agent is installed but this session could not use it: {reason}": "O agente está instalado, mas esta sessão não conseguiu usá-lo: {reason}",
   "Agent install failed: {message}": "Falha ao instalar o Agent: {message}",
   "Make this session resumable": "Tornar esta sessão retomável",
   "Run a security audit of {name}": "Executar auditoria de segurança de {name}",
@@ -918,5 +924,8 @@ export const pt = {
   "Copy address": "Copiar endereço",
   "Copy the SSH command": "Copiar comando SSH",
   "The host and its saved password leave the vault, on every synced device too. Open sessions stay open.": "O host e a senha salva saem do cofre, também nos outros dispositivos sincronizados. As sessões abertas continuam abertas.",
+  // --- Terminal paste ---
+  "Paste text with line breaks?": "Colar texto com quebras de linha?",
+  "Here each line break works as Enter: every line runs as soon as it is pasted.": "Aqui cada quebra de linha funciona como Enter: cada linha é executada assim que é colada.",
   // END
 } as const satisfies Record<string, string>;

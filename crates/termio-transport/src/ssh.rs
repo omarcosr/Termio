@@ -1083,6 +1083,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
 
+    type Execs = std::collections::HashMap<ChannelId, (String, Vec<u8>)>;
+
     /// A server that accepts one password and echoes the pty back, prefixed.
     #[derive(Clone)]
     struct Echo {
@@ -1102,7 +1104,7 @@ mod tests {
         sftp_started: usize,
         /// Commands it was asked to run other than the agent, which it refuses, and any input
         /// sent on their channels.
-        execs: Arc<Mutex<std::collections::HashMap<ChannelId, (String, Vec<u8>)>>>,
+        execs: Arc<Mutex<Execs>>,
         /// Session channels the client has not closed.
         open: Arc<Mutex<std::collections::HashSet<ChannelId>>>,
         /// How long the next session channel takes to open, as over a link that stalls.

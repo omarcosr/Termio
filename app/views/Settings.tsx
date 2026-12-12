@@ -579,6 +579,12 @@ export function Settings() {
                   <Setting label={t("Padding")} hint={t("Space between the text and the edge of the pane.")}>
                     <Segments value={String(appearance.padding)} options={[0, 4, 6, 10, 16].map(padding => ({ value: String(padding), label: `${padding}` }))} onChange={value => saveAppearance({ padding: Number(value) })} />
                   </Setting>
+                  <Setting label={t("Right button copies and pastes")} hint={t("With text selected it copies it; with nothing selected it pastes. In programs that use the mouse, hold Shift.")}>
+                    <Segments value={appearance.rightButtonClipboard === false ? "off" : "on"} options={[{ value: "off", label: t("Off") }, { value: "on", label: t("On") }] as const} onChange={value => saveAppearance({ rightButtonClipboard: value === "on" })} />
+                  </Setting>
+                  <Setting label={t("Ctrl+C and Ctrl+V copy and paste")} hint={t("Ctrl+C copies only while text is selected; otherwise it interrupts the program. Off: both go to the program. Ctrl+Shift+C and Ctrl+Shift+V always copy and paste.")}>
+                    <Segments value={appearance.ctrlClipboard === false ? "off" : "on"} options={[{ value: "off", label: t("Off") }, { value: "on", label: t("On") }] as const} onChange={value => saveAppearance({ ctrlClipboard: value === "on" })} />
+                  </Setting>
                   {ANDROID ? (
                     <Setting label={t("Unlock with fingerprint")} hint={t("The vault password is sealed by this phone's secure hardware; your fingerprint or screen lock opens it.")}>
                       <Segments value={ui.fingerprint ? "on" : "off"} options={[{ value: "off", label: t("Off") }, { value: "on", label: t("On") }] as const} onChange={value => { void setFingerprint(value === "on"); }} />

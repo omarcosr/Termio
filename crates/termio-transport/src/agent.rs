@@ -75,17 +75,30 @@ fn take_spare(target: &Target) -> Option<(SocketAddr, Rendezvous)> {
     (at.elapsed() < SPARE_AGE).then_some((address, rendezvous))
 }
 
-async fn start_agent(target: &Target, verifier: Arc<dyn Verifier>) -> Result<(SocketAddr, Rendezvous), String> {
+/// Why a session runs over plain SSH instead of the agent.
+struct Fallback {
+    reason: String,
+    /// Installing the agent again fixes it: it is missing, or too old for this app.
+    install: bool,
+}
+
+impl From<String> for Fallback {
+    fn from(reason: String) -> Self {
+        Self { reason, install: false }
+    }
+}
+
+async fn start_agent(target: &Target, verifier: Arc<dyn Verifier>) -> Result<(SocketAddr, Rendezvous), Fallback> {
     let output = exec_until(target, verifier, START, Rendezvous::PREFIX).await?;
     if output.contains("TERMIO-AGENT-MISSING") {
-        return Err("termio-agent is not installed on this server; using plain SSH".into());
+        return Err(Fallback { reason: "termio-agent is not installed on this server; using plain SSH".into(), install: true });
     }
     let rendezvous = Rendezvous::parse(&output).ok_or_else(|| {
         // A rendezvous line that does not parse comes from an agent of another protocol version.
         if output.lines().any(|line| line.starts_with(Rendezvous::PREFIX)) {
-            "the agent on this server is outdated; install the agent again. Using plain SSH".to_owned()
+            Fallback { reason: "the agent on this server is outdated; install the agent again. Using plain SSH".into(), install: true }
         } else {
-            "the agent did not start; using plain SSH".to_owned()
+            Fallback::from("the agent did not start; using plain SSH".to_owned())
         }
     })?;
     let address = resolve(&target.host, rendezvous.port).ok_or_else(|| format!("cannot resolve {}", target.host))?;
@@ -134,12 +147,12 @@ impl AgentShell {
         let shared = link.clone();
         runtime().spawn(async move {
             sink.status("connecting");
-            let started = if target.jump.is_some() {
-                Err("the agent needs a direct route to the server; using SSH through the jump host".to_owned())
+            let started: Result<_, Fallback> = if target.jump.is_some() {
+                Err("the agent needs a direct route to the server; using SSH through the jump host".to_owned().into())
             } else {
                 match take_spare(&target) {
                     Some((address, rendezvous)) if reachable(address, &rendezvous, Duration::from_millis(1500)).await => Ok((address, rendezvous)),
-                    _ if udp_blocked(&target) => Err("UDP to the agent does not get through on this route; using plain SSH".to_owned()),
+                    _ if udp_blocked(&target) => Err("UDP to the agent does not get through on this route; using plain SSH".to_owned().into()),
                     // The agent came up over SSH, but SSH may reach the server through a proxy or a
                     // TCP-only port forward that its UDP port is not behind: check before trusting it,
                     // or the tab would sit "reconnecting" to an address that never answers.
@@ -147,7 +160,7 @@ impl AgentShell {
                         Ok((address, rendezvous)) if reachable(address, &rendezvous, PROBE).await => Ok((address, rendezvous)),
                         Ok((address, rendezvous)) => {
                             mark_udp_blocked(&target);
-                            Err(format!("the agent's UDP port {} is unreachable at {}; using plain SSH", rendezvous.port, address.ip()))
+                            Err(format!("the agent's UDP port {} is unreachable at {}; using plain SSH", rendezvous.port, address.ip()).into())
                         }
                         Err(reason) => Err(reason),
                     },
@@ -175,10 +188,11 @@ impl AgentShell {
                         *link = Link::Agent(tx);
                         Next::Run(address, rendezvous, columns, lines, rx)
                     }
-                    (Link::Starting(queued, size), Err(reason)) => {
+                    (Link::Starting(queued, size), Err(fallback)) => {
                         let (columns, lines) = size.unwrap_or((columns, lines));
+                        // The reason first: the UI knows why before it shows the SSH session.
+                        sink.notice(if fallback.install { "agent.missing" } else { "agent" }, &fallback.reason);
                         sink.notice("transport", "ssh");
-                        sink.notice("agent", &reason);
                         let shell = SshShell::connect(target, columns, lines, verifier, sink.clone());
                         for bytes in queued {
                             let _ = shell.write(&bytes);
